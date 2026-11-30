@@ -65,6 +65,16 @@ function mimeOf(filePath: string): string {
   return MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
 }
 
+/**
+ * 标记路径的入参校验：只认「字符串数组」。
+ * 设计稿节点名可以自带 ` / `，所以路径按段传来，不在字符串上再拆（见 specs/marks-path-find-board.md D1）；
+ * 不合规就当没给，由 MarksStore 回落成节点 id。
+ */
+function markPath(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  return raw.every((seg): seg is string => typeof seg === 'string') ? raw : undefined;
+}
+
 /** 项目内资源 → /files URL（项目名可能带斜杠，按段编码） */
 function filesUrl(project: string, relPath: string): string {
   const projectPart = project.split('/').map(encodeURIComponent).join('/');
@@ -670,7 +680,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
                   nodeId: req.nodeId,
                   name: req.name,
                   type: req.type,
-                  path: req.path,
+                  path: markPath(req.path),
                 }),
               });
               break;
@@ -1023,13 +1033,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
               sendJson(404, { ok: false, error: `未注册的项目：${projectIn}` });
               return;
             }
+            const pathIn = markPath(body['path']);
             const mark = marks.add({
               project: projectIn,
               nodeId,
               ...(typeof body['file'] === 'string' && body['file'] !== '' ? { file: body['file'] } : {}),
               ...(typeof body['name'] === 'string' ? { name: body['name'] } : {}),
               ...(typeof body['type'] === 'string' ? { type: body['type'] } : {}),
-              ...(typeof body['path'] === 'string' ? { path: body['path'] } : {}),
+              ...(pathIn !== undefined ? { path: pathIn } : {}),
             });
             sendJson(200, { ok: true, mark });
             return;

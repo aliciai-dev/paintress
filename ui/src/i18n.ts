@@ -17,6 +17,8 @@ export interface Messages {
   noFiles: string;
   marks: string;
   clear: string;
+  findBoard: string;
+  findBoardHint: string;
   liveReload: string;
   refreshList: string;
   pickProject: string;
@@ -120,6 +122,8 @@ const MESSAGES: Record<Lang, Messages> = {
     noFiles: '没有 .ptr / .pen 文件',
     marks: '标记',
     clear: '清空',
+    findBoard: '定位画板',
+    findBoardHint: '先选中一个组件',
     liveReload: '实时刷新',
     refreshList: '刷新列表',
     pickProject: '从左侧选择项目',
@@ -212,6 +216,8 @@ const MESSAGES: Record<Lang, Messages> = {
     noFiles: 'No .ptr / .pen files',
     marks: 'Marks',
     clear: 'Clear',
+    findBoard: 'Find board',
+    findBoardHint: 'Select a component first',
     liveReload: 'Live reload',
     refreshList: 'Refresh',
     pickProject: 'Pick a project on the left',

@@ -134,6 +134,13 @@ a.ghost {
   gap: 8px;
 }
 
+/* 标题右侧的动作组：space-between 只留「标题 / 动作」两段，按钮不会互相推开 */
+.section h2 .actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .hint {
   font-size: 11px;
   color: var(--muted);
@@ -261,6 +268,14 @@ a.ghost {
   color: var(--accent);
 }
 
+.ghost:disabled,
+.ghost:disabled:hover {
+  opacity: 0.4;
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: default;
+}
+
 /* ---------- 舞台 ---------- */
 .stage {
   display: flex;
@@ -353,6 +368,14 @@ a.ghost {
   letter-spacing: 0;
 }
 
+/* 纯图标按钮：纵向对齐图标中心，不给文字撑行高 */
+.ghost.tiny.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 4px;
+  line-height: 1;
+}
+
 .crumbs {
   display: flex;
   align-items: center;
@@ -396,8 +419,9 @@ a.ghost {
 }
 
 .sep {
-  color: var(--border);
+  color: var(--muted);
   font-size: 11px;
+  opacity: 0.65;
 }
 
 /* ---------- 品牌 ---------- */

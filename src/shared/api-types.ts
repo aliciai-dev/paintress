@@ -14,8 +14,11 @@ export interface Mark {
   nodeId: string;
   name?: string;
   type?: string;
-  /** 祖先链展示串，如 "App / Card / Title" */
-  path: string;
+  /**
+   * 祖先链：一站一个节点，根 → 叶；首段是画板（顶层节点的名字）。
+   * 无名字的节点记作 `(frame)` —— 名字里可以自带 ` / `，所以按段存、不按分隔符拆。
+   */
+  path: string[];
   at: number;
 }
 
@@ -53,5 +56,5 @@ export interface MarkInput {
   nodeId: string;
   name?: string;
   type?: string;
-  path?: string;
+  path?: string[];
 }

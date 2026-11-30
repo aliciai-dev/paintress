@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import {
   addMark,
   clearMarks,
@@ -33,6 +33,7 @@ import { isNewer } from '../../src/shared/version-compare.js';
 import { bindViewport, type ViewportBinding } from './frame-viewport';
 import { FRAME_STYLE } from './frame-style';
 import { changedRemainingMs } from './changed';
+import { formatPath, locationOf, segmentOf, segmentsOf } from './mark-path';
 import { formatRelative } from './recency';
 import { parseViewport } from './viewport';
 import {
@@ -1078,8 +1079,14 @@ export default function App() {
     window.location.href = exportUrl(project, file, board, exportScale());
   }
 
-  function focusBoard(id: string | null): void {
+  function focusBoard(id: string | null, reveal = false): void {
     setActiveBoard(id);
+    if (reveal && id !== null) {
+      // 定位画板：索引得让人看见。手点索引不传 reveal（它本来就看得见，再挪一下反而刺眼）
+      queueMicrotask(() => {
+        boardBarEl?.querySelector<HTMLElement>('.board.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+      });
+    }
     if (!viewportCtl) return;
     if (id === null) {
       viewportCtl.fitAll();
@@ -1087,6 +1094,43 @@ export default function App() {
     }
     const b = boards().find((x) => x.id === id);
     if (b) viewportCtl.focusBox({ x: b.x, y: b.y, w: b.w, h: b.h });
+  }
+
+  /** 画板显示名：与画板条同一回落（无名画板显示 #id） */
+  function boardLabel(id: string): string {
+    return boards().find((x) => x.id === id)?.name ?? `#${id}`;
+  }
+
+  /**
+   * 选中节点所属的画板（顶层节点）：直接问 DOM。
+   * 渲染器给每个顶层节点都标了 data-board，向上找一层就够，和眼睛看到的一致。
+   */
+  function boardOfSelection(): string | null {
+    const id = selectedId();
+    if (id === null) return null;
+    const doc = frameDoc();
+    if (!doc) return null;
+    const el = doc.querySelector<HTMLElement>(`[data-node-id="${cssEscape(id)}"]`);
+    return el?.closest<HTMLElement>('[data-board]')?.dataset['nodeId'] ?? null;
+  }
+
+  /** 按钮状态用它；读一下 boards() 只为在 iframe 重挂载（重新量画板）后重算 */
+  const selectedBoardId = createMemo((): string | null =>
+    boards().length === 0 ? null : boardOfSelection(),
+  );
+
+  /** 定位画板：跳到选中组件所在的那块板（与点画板条上的索引同一动作） */
+  function revealSelectedBoard(): void {
+    // 点击时重查一次 DOM：iframe 刚重渲的瞬间 memo 可能是旧值，查不到就什么都不做
+    const boardId = boardOfSelection();
+    if (boardId === null) return;
+    focusBoard(boardId, true);
+  }
+
+  /** 按钮 tooltip：没选中就说怎么用，有选中就报画板名 */
+  function findBoardTitle(): string {
+    const id = selectedBoardId();
+    return id === null ? m().findBoardHint : `${m().findBoard} · ${boardLabel(id)}`;
   }
 
   /// 祖先链（面包屑）：从命中元素逐层向上
@@ -1123,7 +1167,7 @@ export default function App() {
         ...(file !== null ? { file } : {}),
         ...(el.dataset['nodeName'] !== undefined ? { name: el.dataset['nodeName'] } : {}),
         ...(el.dataset['nodeType'] !== undefined ? { type: el.dataset['nodeType'] } : {}),
-        path: chain.map((c) => c.name ?? c.type).join(' / '),
+        path: segmentsOf(chain),
       });
       setMarks((await fetchMarks(project)).marks);
       setError(null);
@@ -1388,37 +1432,67 @@ export default function App() {
         <Show when={marks().length > 0}>
           <section class="section marks">
             <h2>
-              {m().marks}
-              <button class="ghost tiny" onClick={() => void clearAllMarks()}>
-                {m().clear}
-              </button>
+              <span>{m().marks}</span>
+              <span class="actions">
+                {/* 定位画板：画板一多，靠画板条逐块翻找不到「这块组件属于哪块板」 */}
+                <button
+                  class="ghost tiny icon-btn"
+                  disabled={selectedBoardId() === null}
+                  title={findBoardTitle()}
+                  aria-label={m().findBoard}
+                  onClick={revealSelectedBoard}
+                >
+                  {/* 准星：瞄一下选中组件落在哪块板上 */}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="22" x2="18" y1="12" y2="12" />
+                    <line x1="6" x2="2" y1="12" y2="12" />
+                    <line x1="12" x2="12" y1="6" y2="2" />
+                    <line x1="12" x2="12" y1="22" y2="18" />
+                  </svg>
+                </button>
+                <button class="ghost tiny" onClick={() => void clearAllMarks()}>
+                  {m().clear}
+                </button>
+              </span>
             </h2>
             <ul class="list">
               <For each={marks()}>
-                {(m) => (
-                  <li>
-                    <button
-                      class="item"
-                      classList={{ active: selectedId() === m.nodeId }}
-                      onClick={() => {
-                        // 标记记了文件：跨文件点击先切稿，避免在错误的画布上找 id
-                        if (m.file !== undefined && m.file !== activeFile()) {
-                          openFile(m.file);
-                          return;
-                        }
-                        focusNodeById(m.nodeId);
-                      }}
-                    >
-                      <span class="item-name">
-                        <b class="mark-no">#{m.shortId}</b> {m.name ?? m.nodeId}
-                      </span>
-                      <span class="item-meta">
-                        {m.file !== undefined && m.file !== activeFile() ? `${m.file} · ` : ''}
-                        {m.path}
-                      </span>
-                    </button>
-                  </li>
-                )}
+                {(mark) => {
+                  // 老 bundle / 老 daemon 混跑时 path 可能还是字符串：按单段兜底，不抛错
+                  const segments = (): string[] => (Array.isArray(mark.path) ? mark.path : [String(mark.path)]);
+                  const elsewhere = (): boolean => mark.file !== undefined && mark.file !== activeFile();
+                  const where = (): string => formatPath(locationOf(segments()));
+                  // 第二行只回答「它在哪」：末端（节点名）第一行已经写了
+                  const meta = (): string =>
+                    [elsewhere() ? (mark.file ?? '') : '', where()].filter((s) => s !== '').join(' · ');
+                  return (
+                    <li>
+                      <button
+                        class="item"
+                        classList={{ active: selectedId() === mark.nodeId }}
+                        onClick={() => {
+                          // 标记记了文件：跨文件点击先切稿，避免在错误的画布上找 id
+                          if (mark.file !== undefined && mark.file !== activeFile()) {
+                            openFile(mark.file);
+                            return;
+                          }
+                          focusNodeById(mark.nodeId);
+                        }}
+                      >
+                        <span class="item-name">
+                          <b class="mark-no">#{mark.shortId}</b> {mark.name ?? mark.nodeId}
+                        </span>
+                        <Show when={meta() !== ''}>
+                          {/* title 挂全链：长链折行时鼠悬停仍能拿到完整路径 */}
+                          <span class="item-meta" title={formatPath(segments())}>
+                            {meta()}
+                          </span>
+                        </Show>
+                      </button>
+                    </li>
+                  );
+                }}
               </For>
             </ul>
           </section>
@@ -1452,10 +1526,11 @@ export default function App() {
                 {(c, i) => (
                   <>
                     <Show when={i() > 0}>
-                      <span class="sep">/</span>
+                      {/* 面包屑按 › 分层：节点名里本来就带 ` / `，用 / 当分隔符会把一层读成好几层 */}
+                      <span class="sep">›</span>
                     </Show>
                     <button class="crumb" classList={{ active: selectedId() === c.id }} onClick={() => focusNodeById(c.id)}>
-                      {c.name ?? c.type}
+                      {segmentOf(c)}
                     </button>
                   </>
                 )}

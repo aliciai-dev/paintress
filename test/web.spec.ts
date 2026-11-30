@@ -514,7 +514,7 @@ describe('会话标记（marks API）', () => {
 
   interface MarkBody {
     ok: boolean;
-    mark: { shortId: number; nodeId: string; name?: string; path: string; file?: string };
+    mark: { shortId: number; nodeId: string; name?: string; path: string[]; file?: string };
   }
 
   const post = async (body: Record<string, unknown>): Promise<Response> =>
@@ -525,12 +525,26 @@ describe('会话标记（marks API）', () => {
     });
 
   it('POST 分配短号', async () => {
-    const res = await post({ project: PROJECT, nodeId: 'title', name: 'Title', type: 'text', path: 'App / Title' });
+    const res = await post({
+      project: PROJECT,
+      nodeId: 'title',
+      name: 'Title',
+      type: 'text',
+      // 路径按段传：节点名可以自带 “ / ”，拼成字符串再拆就分不清层了
+      path: ['App', 'Title'],
+    });
     expect(res.status).toBe(200);
     const body = (await res.json()) as MarkBody;
     expect(body.ok).toBe(true);
     expect(body.mark.nodeId).toBe('title');
     expect(body.mark.shortId).toBeGreaterThan(0);
+    // 名字里自带斜杠也只是同一段：段数组原样回来
+    expect(body.mark.path).toEqual(['App', 'Title']);
+  });
+
+  it('path 不是字符串数组时当作没给，回落到节点 id', async () => {
+    const legacy = (await (await post({ project: PROJECT, nodeId: 'legacy', path: 'App / X' })).json()) as MarkBody;
+    expect(legacy.mark.path).toEqual(['legacy']);
   });
 
   it('同一文件同一 nodeId 复用短号；不同文件的同 id 各自分配', async () => {

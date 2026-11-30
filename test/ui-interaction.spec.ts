@@ -38,6 +38,27 @@ beforeAll(async () => {
   copyFileSync(join(import.meta.dirname, 'fixtures/basic.pen'), join(dir, 'second.ptr'));
   // 多画板稿：画板条与单帧导出控件
   copyFileSync(join(import.meta.dirname, 'fixtures/boards.pen'), join(dir, 'boards.ptr'));
+  // 名字自带「 / 」的稿子：标记第二行不能把一层读成好几层
+  copyFileSync(join(import.meta.dirname, 'fixtures/slash-board.pen'), join(dir, 'slash.ptr'));
+  // 画板多到条上装不下：定位画板的「把索引滚回视野」才有可观测的行为
+  writeFileSync(
+    join(dir, 'many.ptr'),
+    JSON.stringify({
+      version: '2.21',
+      fileToken: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee02',
+      children: Array.from({ length: 12 }, (_, i) => ({
+        type: 'frame',
+        id: `b${i}`,
+        name: `板 ${i + 1}`,
+        x: i * 400,
+        y: 0,
+        width: 360,
+        height: 300,
+        fill: '#FFFFFF',
+        children: [{ type: 'rectangle', id: `n${i}`, name: `N ${i + 1}`, x: 20, y: 20, width: 80, height: 40, fill: '#E2E8F0' }],
+      })),
+    }),
+  );
   // 负坐标 + 自动高度画板：画布盒子装不下内容时的剪切回归
   copyFileSync(join(import.meta.dirname, 'fixtures/offscreen.pen'), join(dir, 'offscreen.ptr'));
   // ref.descendants 是对象映射：属性面板要统计覆写条数
@@ -103,6 +124,33 @@ async function widthOf(page: Page, selector: string): Promise<number> {
   const box = await page.locator(selector).boundingBox();
   if (box === null) throw new Error(`找不到元素：${selector}`);
   return box.width;
+}
+
+/** 视口动画是 180ms：等它落定再量倍率，免得读到中间帧 */
+async function settle(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 320));
+}
+
+/** iframe 里 .ptr-canvas 的当前倍率（matrix 的 a 分量） */
+async function canvasScale(page: Page): Promise<number> {
+  const value = await page
+    .frameLocator('.preview')
+    .locator('.ptr-canvas')
+    .evaluate((el) => (globalThis as any).getComputedStyle(el).transform as string);
+  const m = /matrix\(([^)]+)\)/.exec(value);
+  const head = m?.[1]?.split(',')[0];
+  return head === undefined ? 1 : Number(head);
+}
+
+/** 标记区每一行：名称 / 第二行的位置串 / 第二行 title（全链） */
+async function markRowTexts(page: Page): Promise<{ name: string; meta: string; title: string | null }[]> {
+  return page.$$eval('.marks .item', (els) =>
+    els.map((el) => ({
+      name: el.querySelector('.item-name')?.textContent?.trim() ?? '',
+      meta: el.querySelector('.item-meta')?.textContent?.trim() ?? '',
+      title: el.querySelector('.item-meta')?.getAttribute('title') ?? null,
+    })),
+  );
 }
 
 async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -232,6 +280,95 @@ browserDescribe('查看器交互（真实浏览器）', () => {
       await page.keyboard.press('Enter');
       await page.waitForSelector('.qs-list', { state: 'detached' });
       expect(page.url()).toContain('design.ptr');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('标记第二行：画板 › 中间层，名字里的斜杠不被当成分隔符', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    try {
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=slash.ptr`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.boardbar');
+      const frame = page.frameLocator('.preview');
+
+      // 深层节点：板名和两个中间层各自算一段，无名帧记作 (frame)
+      // 标记是项目级的（同项目其他用例点过的会留着），所以看新增的最后一行，不看第一行
+      const seeded = (await markRowTexts(page)).length;
+      await frame.locator('[data-node-id="deep-title"]').click();
+      await page.waitForFunction(
+        (want) => ((globalThis as any).document.querySelectorAll('.marks .item').length as number) > want,
+        seeded,
+      );
+      const deep = (await markRowTexts(page)).at(-1);
+      expect(deep?.name).toContain('Title');
+      expect(deep?.meta).toBe('Shell / Browse / View › Workspace / View › (frame)');
+      // title 上是完整链：折行时悬停还能拿到末端
+      expect(deep?.title).toBe('Shell / Browse / View › Workspace / View › (frame) › Title');
+
+      // 面包屑也按 › 分层，且层数 = 祖先节点数
+      const seps = await page.$$eval('.crumbs .sep', (els) => els.map((el) => el.textContent?.trim()));
+      expect(seps).toEqual(['›', '›', '›']);
+
+      // 标记本身就是画板：只剩画板一段，第二行整行不渲染
+      await frame.locator('[data-node-id="shell-board"]').click({ position: { x: 4, y: 4 } });
+      await page.waitForFunction(
+        (want) => ((globalThis as any).document.querySelectorAll('.marks .item').length as number) > want,
+        seeded + 1,
+      );
+      const board = (await markRowTexts(page)).at(-1);
+      expect(board?.name).toContain('Shell / Browse / View');
+      expect(board?.meta).toBe('');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('定位画板：选中组件 → 对应索引被选中并滚回视野，画布缩放到那块板', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' });
+    try {
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=many.ptr`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.boardbar');
+      const frame = page.frameLocator('.preview');
+      const strip = page.locator('.boardbar-scroll');
+
+      // 先跳到第 11 块板并点里面的组件，记下「点索引」得到的倍率作为基准
+      await page.locator('.boardbar .board').filter({ hasText: '板 11' }).click();
+      await settle();
+      const chipScale = await canvasScale(page);
+      await frame.locator('[data-node-id="n10"]').click();
+      await page.waitForSelector('.marks .icon-btn');
+
+      // 缩到整张画布 + 把条滚回最左：第 11 块板既不在视野里也不在条上（正是翻不到的形状）
+      await page.keyboard.press('Shift+1');
+      await settle();
+      await strip.evaluate((el) => {
+        el.scrollLeft = 0;
+      });
+      expect(await canvasScale(page)).toBeLessThan(chipScale);
+      expect(await strip.evaluate((el) => el.scrollLeft)).toBe(0);
+
+      const find = page.locator('.marks .icon-btn');
+      expect(await find.isDisabled()).toBe(false);
+      expect(await find.getAttribute('title')).toContain('定位画板');
+      await find.click();
+
+      await page.waitForFunction(
+        () =>
+          (((globalThis as any).document.querySelector('.boardbar .board.active') as { textContent?: string } | null)
+            ?.textContent ?? '').includes('板 11'),
+      );
+      await settle();
+      // 与点索引同一个效果：倍率回到那块板，且索引真的被滚回视野
+      expect(await canvasScale(page)).toBeCloseTo(chipScale, 3);
+      expect(await strip.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+
+      // 点空白取消选中 → 按钮禁用并换成「先选中一个组件」
+      await frame.locator('body').click({ position: { x: 2, y: 2 } });
+      await page.waitForSelector('.marks .icon-btn[disabled]');
+      expect(await find.getAttribute('title')).toContain('先选中一个组件');
     } finally {
       await page.close();
     }

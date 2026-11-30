@@ -1,0 +1,43 @@
+{
+  "version": "2.21",
+  "fileToken": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee01",
+  "children": [
+    {
+      "type": "frame",
+      "id": "shell-board",
+      "name": "Shell / Browse / View",
+      "x": 0,
+      "y": 0,
+      "width": 600,
+      "height": 400,
+      "layout": "vertical",
+      "padding": 16,
+      "gap": 8,
+      "fill": "#FFFFFF",
+      "children": [
+        {
+          "type": "frame",
+          "id": "workspace-frame",
+          "name": "Workspace / View",
+          "width": "fill_container",
+          "height": 200,
+          "padding": 12,
+          "fill": "#F8FAFC",
+          "children": [
+            {
+              "type": "frame",
+              "id": "anon-frame",
+              "width": "fill_container",
+              "height": 80,
+              "padding": 8,
+              "fill": "#EEF2FF",
+              "children": [
+                { "type": "text", "id": "deep-title", "name": "Title", "content": "深层标题", "fontSize": 16, "fill": "#0F172A" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

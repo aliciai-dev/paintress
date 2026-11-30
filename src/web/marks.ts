@@ -43,7 +43,8 @@ export class MarksStore {
       nodeId: input.nodeId,
       name: input.name,
       type: input.type,
-      path: input.path ?? input.nodeId,
+      // 没给路径时退回节点 id：至少还能定位到唯一一个元素
+      path: input.path ?? [input.nodeId],
       at: Date.now(),
     };
     bucket.set(key, mark);

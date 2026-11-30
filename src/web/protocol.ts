@@ -11,7 +11,7 @@ export type ClientRequest =
   | { kind: 'attach'; project: string }
   | { kind: 'detach'; project: string }
   | { kind: 'marks'; project: string }
-  | { kind: 'mark'; project: string; nodeId: string; name?: string; type?: string; path?: string }
+  | { kind: 'mark'; project: string; nodeId: string; name?: string; type?: string; path?: string[] }
   | { kind: 'clear-marks'; project: string }
   | { kind: 'fonts'; project: string }
   | { kind: 'changes'; path: string; ids: string[] }

@@ -267,3 +267,13 @@
 - `preset seed apply:true` 也接入通知；新增的 `nodesAffectedByPresets` 合并计算新建 token / 组，只遍历每份设计稿一次。dry-run 不通知。
 - 两条都先有失败回归再修；`pnpm check` 0 错误、**34 文件 455 用例全绿**、`pnpm build` 通过。
 - 证据：`.agents/implementations/2026-11-15_2050_review-highlight-nested-designs-and-seed.md`。
+
+### 标记路径分段 + 定位画板（2026-11-30）
+
+- 现象：侧栏标记的第二行是祖先链用 ` / ` 拼成的字符串，而设计稿里的节点 name 本来就带 ` / `（`Shell / Browse / View`、`Panel / Viewer 中列`）。两种信息撞同一个分隔符：一块画板读起来像三层，路径看着像在几块板之间跳。
+- 先定责：`raybend/design` 当前 7 条标记的 path 与 `design/browse.ptr` 的 JSON 祖先链**逐字一致**，4269 个节点 id 无重复，渲染器也是忠实嵌套 —— 树是对的，错的是展示。
+- 做法：`Mark.path` 由 `string` 改为**段数组**（`string[]`），新增 `ui/src/mark-path.ts`（`segmentsOf` / `locationOf` / `formatPath`，纯函数无 DOM）；显示用 ` › `，无名节点记作 `(frame)`；第二行只说「画板 › 中间层」（末端不重复，就是第一行的节点名），整行 `title` 挂全链；面包屑分隔符同步换 `›`、无名 crumb 也带括号。daemon 两处只在字符串数组时接受 `path`，否则回落节点 id。
+- 定位画板（复审定名「定位画板」/“Find board”）：标记标题右侧、Clear 左边的准星按钮（内联 SVG，无新组件）；取选中节点 `closest('[data-board]')` 得到画板 id，复用 `focusBoard`（= 点索引的同一动作），并把 `.board.active` 索引滚进画板条中间；无选中/选中不在画布时禁用并提示「先选中一个组件」。键盘快捷键不做（operator 复审确认）。
+- 质量基线：双端 `tsc` 0 错误、**35 文件 482 用例全绿**、`pnpm build` 通过。
+- 真实稿复核（browse.ptr，27 块板）：`ViewerCanvas` 的第二行 = `Shell / Browse / View › Workspace / View › Panel / Viewer 中列 › ViewerCanvas`；点定位画板后 active = `Shell / Browse / View`，画板条 `scrollLeft` 4566 → 199。
+- 证据：`specs/marks-path-find-board.md`；`.agents/implementations/2026-11-30_2001_marks-path-and-find-board.md`。
