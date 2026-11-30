@@ -364,6 +364,8 @@ browserDescribe('查看器交互（真实浏览器）', () => {
       // 与点索引同一个效果：倍率回到那块板，且索引真的被滚回视野
       expect(await canvasScale(page)).toBeCloseTo(chipScale, 3);
       expect(await strip.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+      // 定位只改画板与视口，不能把原来的选中/高亮弄丢
+      expect(await frame.locator('[data-node-id="n10"]').getAttribute('data-ptr-selected')).not.toBeNull();
 
       // 点空白取消选中 → 按钮禁用并换成「先选中一个组件」
       await frame.locator('body').click({ position: { x: 2, y: 2 } });
