@@ -134,11 +134,12 @@ a.ghost {
   gap: 8px;
 }
 
-/* 标题右侧的动作组：space-between 只留「标题 / 动作」两段，按钮不会互相推开 */
+/* 标题右侧的动作组：space-between 只留「标题 / 动作」两段，按钮不会互相推开。
+   并排按钮的间距取全站同一值 6px（同 .tools / .boardbar / .boardbar-export）。 */
 .section h2 .actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 
 .hint {
