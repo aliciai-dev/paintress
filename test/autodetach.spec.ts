@@ -22,6 +22,14 @@ async function names(): Promise<string[]> {
   return res.projects.map((p) => p.name);
 }
 
+/** 单行项目信息（含 agent / 浏览器连接数）；不存在时 null */
+async function projectInfo(name: string): Promise<{ name: string; agentConns: number; browserConns: number } | null> {
+  const res = (await (await fetch(`${baseUrl}/api/projects`)).json()) as {
+    projects: { name: string; agentConns: number; browserConns: number }[];
+  };
+  return res.projects.find((p) => p.name === name) ?? null;
+}
+
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -76,20 +84,30 @@ describe('agent 退出后自动退场', () => {
   it('最后一条 attach 断开 → 宽限期内仍在，超时后解绑', async () => {
     await sendRequest({ kind: 'watch', project: 'auto1', dir: projectDir, owner: 'agent' });
     const handle = await attachPersistent('auto1');
+    const closedAt = Date.now();
     handle.close();
 
-    await sleep(Math.floor(GRACE_MS / 5));
-    expect(await names()).toContain('auto1'); // 宽限期：给 agent 重启留活路
-
-    await waitFor(async () => !(await names()).includes('auto1'));
+    // 不要「睡一小段再断言还在」：满机器跑全量用例时事件循环会晚到，
+    // 等这个断言真正跑起来时宽限期可能已经过完了（曾以 expected [] to include 'auto1' 失败）。
+    // 改成量「从断开到消失」的时长：短于宽限期才算真的提前退场，忙的时候只会测得更久。
+    expect((await projectInfo('auto1'))?.name).toBe('auto1');
+    let goneAt = Number.NaN;
+    await waitFor(async () => {
+      const still = (await projectInfo('auto1')) !== null;
+      if (!still && Number.isNaN(goneAt)) goneAt = Date.now();
+      return !still;
+    });
+    // 定时器可能比 Date.now() 早 1ms 落地，留 5ms 容差
+    expect(goneAt - closedAt).toBeGreaterThanOrEqual(GRACE_MS - 5);
   });
 
   it('宽限期内重新 attach → 退场被撤销', async () => {
     await sendRequest({ kind: 'watch', project: 'auto2', dir: projectDir, owner: 'agent' });
     const first = await attachPersistent('auto2');
     first.close();
+    // 等到 daemon 真的记下「0 个 agent」（宽限计时器已排上），而不是睡一个可能超时的固定值
+    await waitFor(async () => (await projectInfo('auto2'))?.agentConns === 0);
 
-    await sleep(50);
     const second = await attachPersistent('auto2');
     await sleep(GRACE_MS * 2);
     expect(await names()).toContain('auto2');
