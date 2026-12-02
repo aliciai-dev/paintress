@@ -65,6 +65,7 @@ paintress install pi cursor # 或只写指定的客户端
 
 ```text
 paintress mcp                                             启动 stdio MCP server
+paintress help [command]                                  单条命令的用法与例子（等价于 <cmd> --help）
 paintress new <file> [--name n] [--width n] [--height n] [--fill c]
                     [--layout vertical|horizontal|none] [--padding n] [--gap n] [--force]
                                                           新建设计稿（一个空画板）
@@ -100,6 +101,8 @@ paintress doctor                                       查看各客户端配置�
 paintress mcp-config <client>                          打印单个客户端的配置片段
 ```
 
+同一份文件只允许一个写者：两个进程同时写会撞车。这种情况 paintress 会自动重试最多 3 次，仍失败才报「文件被修改」并给出下一步——写操作要串行，或者干脆合成一次 `batch` / `tokens` 调用。
+
 ## 查看器
 
 ```bash
@@ -134,6 +137,8 @@ agent 从 MCP 侧拿到同样的保证：`paintress_viewer` 确保查看器在�
 - **字体**按 family 登记来源（`web` 的 CSS URL、项目内的 `css`/`file`、`system` 系统字体、或只存在于安装包的 `bundle`）；来源无法本地验证时还必须给设计期 `preview`。每次读取都会报告哪些 family 加载了、哪些用了替代。
 
 `paintress_preset seed`（默认 dry-run）一次补齐一套起步尺度——27 个 token、6 个 preset 组和两个网络字体。`audit` 找漂移，`establish` 从重复值里提 token，`adjust` 改动前先给影响面。
+
+写操作的回执只有 `changed`（这次动过的 token）；确实需要全量列表时传 `verbose: true`（MCP）或 `--verbose`（CLI），否则直接调 `list`。
 
 ## 环境变量
 

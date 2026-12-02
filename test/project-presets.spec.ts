@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -223,13 +223,74 @@ describe('paintress_preset 工具', () => {
       type: 'color',
       value: '#908030',
       name: '点缀色',
+    })) as { changed: { key: string; value: string }[]; count: number; items?: unknown };
+    // 默认只回 changed：全量 items 要显式 verbose（一次写不再回吐全部 token）
+    expect(set.changed).toEqual([{ key: 'color-accent', type: 'color', value: '#908030' }]);
+    expect(set.count).toBe(1);
+    expect(set.items).toBeUndefined();
+
+    const verbose = (await TOOLS['paintress_preset']!.run({
+      action: 'set',
+      path: design,
+      key: 'color-accent',
+      type: 'color',
+      value: '#908030',
+      name: '点缀色',
+      verbose: true,
     })) as { items: { key: string; name: string }[] };
-    expect(set.items.find((p) => p.key === 'color-accent')?.name).toBe('点缀色');
+    expect(verbose.items.find((p) => p.key === 'color-accent')?.name).toBe('点缀色');
 
     const removed = (await TOOLS['paintress_preset']!.run({ action: 'remove', path: design, key: 'color-accent' })) as {
-      items: { key: string }[];
+      changed: { key: string }[];
     };
-    expect(removed.items.some((p) => p.key === 'color-accent')).toBe(false);
+    expect(removed.changed).toEqual([{ key: 'color-accent' }]);
+    expect(listPresets(root).items.some((p) => p.key === 'color-accent')).toBe(false);
+  });
+
+  it('批量 set：一次读一次写，默认只回 changed；坏 token 整体不落盘', async () => {
+    const path = join(root, PRESET_FILE);
+    const before = statSync(path).mtimeMs;
+    const res = (await TOOLS['paintress_preset']!.run({
+      action: 'set',
+      path: design,
+      tokens: [
+        { key: 'color-a', type: 'color', value: '#111111' },
+        { key: 'radius-a', type: 'radius', value: '4' },
+        { key: 'space-a', type: 'spacing', value: '8' },
+      ],
+    })) as { changed: { key: string; value: string }[]; count: number };
+    expect(res.count).toBe(3);
+    expect(res.changed.map((c) => c.key)).toEqual(['color-a', 'radius-a', 'space-a']);
+    expect(statSync(path).mtimeMs).toBeGreaterThanOrEqual(before);
+
+    const afterBatch = statSync(path).mtimeMs;
+    // preset 写路径是同步的：抛错也是同步的，不是 rejected promise
+    expect(() =>
+      TOOLS['paintress_preset']!.run({
+        action: 'set',
+        path: design,
+        tokens: [
+          { key: 'color-b', type: 'color', value: '#222222' },
+          { key: 'bad-b', type: 'color', value: 'red' },
+        ],
+      }),
+    ).toThrow(/tokens\[1\]\.value/);
+    expect(statSync(path).mtimeMs).toBe(afterBatch);
+    expect(listPresets(root).items.some((p) => p.key === 'color-b')).toBe(false);
+  });
+
+  it('单元素 tokens 也带下标；空 keys 不静默成功', async () => {
+    const path = join(root, PRESET_FILE);
+    const before = statSync(path).mtimeMs;
+    expect(() =>
+      TOOLS['paintress_preset']!.run({
+        action: 'set',
+        path: design,
+        tokens: [{ key: 'bad-single', type: 'color', value: 'red' }],
+      }),
+    ).toThrow(/tokens\[0\]\.value/);
+    expect(() => TOOLS['paintress_preset']!.run({ action: 'remove', path: design, keys: [] })).toThrow(/非空数组/);
+    expect(statSync(path).mtimeMs).toBe(before);
   });
 
   it('没有项目文件时当场初始化（不需要先起 daemon）', async () => {
@@ -241,8 +302,8 @@ describe('paintress_preset 工具', () => {
         key: 'color-x',
         type: 'color',
         value: '#000000',
-      })) as { items: { key: string }[] };
-      expect(res.items.map((p) => p.key)).toEqual(['color-x']);
+      })) as { changed: { key: string }[] };
+      expect(res.changed.map((c) => c.key)).toEqual(['color-x']);
       expect(readFileSync(join(lonely, PRESET_FILE), 'utf8')).toContain('color-x');
     } finally {
       rmSync(lonely, { recursive: true, force: true });

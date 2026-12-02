@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { loadDoc, saveDoc, type DocFlavor } from '../doc/io.js';
+import { loadDoc, saveDoc, retryOnFileChange, type DocFlavor } from '../doc/io.js';
 import { createDoc } from '../doc/create.js';
 import { collectIds, genId } from '../doc/id.js';
 import { validateDoc } from '../doc/validate.js';
@@ -39,14 +39,14 @@ import {
   presetPathFor,
   readComponentsFile,
   removeFontEntry,
-  removePreset,
+  removePresets,
   seedDesignSystem,
   setDefaultFont,
   setFontEntry,
-  setPreset,
+  setPresets,
 } from '../doc/project.js';
 import { isGenericFamily, planFonts, splitFontStack, textFontGaps } from '../doc/fonts.js';
-import { PROP_TOKEN_KIND } from '../doc/presets.js';
+import { PROP_TOKEN_KIND, type PresetType } from '../doc/presets.js';
 import { query as q, get as g, update as u, insert as i, remove as rm, move as mv, batch as bt, type BatchOp } from '../ops/index.js';
 import { expandRefs, renderDocument } from '../render/index.js';
 import { screenshotPen, findBrowser } from '../shot/screenshot.js';
@@ -247,28 +247,35 @@ async function write(
   path: string,
   fn: (doc: ReturnType<typeof loadDoc>['doc'], mark: (ids: string[]) => void) => unknown,
 ): Promise<{ ok: true; result: unknown; warnings: unknown[]; hints: string[] }> {
-  const loaded = loadDoc(path);
   const touched: string[] = [];
   const mark = (ids: string[]): void => {
     touched.push(...ids);
   };
-  const result = fn(loaded.doc, mark);
-  // 校验看「合并项目预设后」的文档，保存写回未合并的原文档：
-  // 否则一次 update 就会把预设值烤进设计稿，人再调预设就不生效了。
-  const presetNames = projectPresetNames(path);
-  const v = validateDoc(loaded.doc, {
-    knownVars: presetNames,
-    presetVars: presetNames,
-    presetGroups: listPresetGroups(path).groups,
-    presetKinds: Object.fromEntries(listPresets(path).items.map((item) => [item.key, item.type])),
-    fontRegistry: projectFontRegistry(path).registry,
+  // 读→改→写整段可重试：另一个进程插在中间时，闭包重新 loadDoc，改动落在最新那份上
+  const { loaded, result, validation } = retryOnFileChange(() => {
+    touched.length = 0;
+    const loaded = loadDoc(path);
+    const result = fn(loaded.doc, mark);
+    // 校验看「合并项目预设后」的文档，保存写回未合并的原文档：
+    // 否则一次 update 就会把预设值烤进设计稿，人再调预设就不生效了。
+    const presetNames = projectPresetNames(path);
+    const validation = validateDoc(loaded.doc, {
+      knownVars: presetNames,
+      presetVars: presetNames,
+      presetGroups: listPresetGroups(path).groups,
+      presetKinds: Object.fromEntries(listPresets(path).items.map((item) => [item.key, item.type])),
+      fontRegistry: projectFontRegistry(path).registry,
+    });
+    if (!validation.ok) {
+      throw new Error(
+        `变更后结构校验失败，未落盘：\n${validation.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`,
+      );
+    }
+    saveDoc(path, loaded.doc, { expectedMtimeMs: loaded.mtimeMs, flavor: loaded.flavor });
+    return { loaded, result, validation };
   });
-  if (!v.ok) {
-    throw new Error(`变更后结构校验失败，未落盘：\n${v.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`);
-  }
-  saveDoc(path, loaded.doc, { expectedMtimeMs: loaded.mtimeMs, flavor: loaded.flavor });
   notifyChanges(path, touched);
-  return { ok: true, result, warnings: v.warnings, hints: collectHints(path, loaded.doc, touched) };
+  return { ok: true, result, warnings: validation.warnings, hints: collectHints(path, loaded.doc, touched) };
 }
 
 function countByType(children: unknown[]): Record<string, number> {
@@ -378,18 +385,46 @@ function remapIds(node: unknown, taken: Set<string>): void {
   if (Array.isArray(kids)) for (const k of kids) remapIds(k, taken);
 }
 
+/**
+ * preset / font 写动作的统一回执：默认只说「这次动了什么」，全量镜像要显式 verbose
+ * （9 次写各自回吐全部 token 是这个工具最大的 token 浪费，见 specs/使用面收口）。
+ */
+function presetReply(
+  path: string | null,
+  changed: unknown[],
+  verbose: boolean,
+  full: () => { items: unknown[]; groups: unknown },
+): Record<string, unknown> {
+  return { ok: true, path, changed, count: changed.length, ...(verbose ? full() : {}) };
+}
+
+/** 批量 tokens 入参归一：类型/形状错误要指到第几条，别只报一句「参数错」 */
+function presetTokenInputs(raw: unknown): { key: string; type: PresetType; value: string; name?: string }[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error('tokens 必须是非空数组');
+  return raw.map((item, i) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(`tokens[${i}] 必须是对象`);
+    const rec = item as Record<string, unknown>;
+    const type = rec['type'];
+    if (!isPresetType(type)) throw new Error(`tokens[${i}].type 必须是 color / radius / spacing / fontSize / font`);
+    const name = typeof rec['name'] === 'string' && rec['name'] !== '' ? rec['name'] : undefined;
+    return {
+      key: typeof rec['key'] === 'string' ? rec['key'] : '',
+      type,
+      value: typeof rec['value'] === 'string' ? rec['value'] : String(rec['value'] ?? ''),
+      ...(name !== undefined ? { name } : {}),
+    };
+  });
+}
+
 export const TOOLS: Record<string, ToolDef> = {
   paintress_viewer: {
     description:
-      'Ensure the local viewer is running and register the project that holds the design. Idempotent: reuse the running process (returns its pid/port, never starts a second one). Call it before drawing, editing or showing a design, without waiting to be asked. Without `dir` it registers the design root (declared in paintress.json, else a design/ ui/ mockups/ style directory, else the cwd when designs live there) — never a code repository root on a guess. When no design root exists yet it returns ok:false with candidates and a `next` instruction: ask the user where designs should live and create it only with their agreement.',
+      'Ensure the viewer is running and the project is registered; call it before the first write. Without dir it picks the design root and asks instead of guessing a repo root.',
     inputSchema: {
-      dir: z.string().optional().describe('Directory to register. Omit it to let paintress pick the design root; pass it only for a non-standard layout'),
-      project: z.string().optional().describe('Project name (the URL segment); defaults to parent/dir'),
-      depth: z.number().int().min(1).max(6).optional().describe('Max depth when listing designs; default 3'),
-      force: z
-        .boolean()
-        .optional()
-        .describe('Register even when the directory looks like a project root (AGENTS.md / package.json / .git) and holds no designs'),
+      dir: z.string().optional().describe('Design root to register (omit: auto)'),
+      project: z.string().optional(),
+      depth: z.number().int().min(1).max(6).optional().describe('Max depth (default 3)'),
+      force: z.boolean().optional().describe('Register a repo root with no designs'),
     },
     run: async (a) => {
       const dir = optStr(a, 'dir');
@@ -458,10 +493,10 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_project: {
     description:
-      'Resolve the project root for a path and report its design-system files (creating them if missing, flagging nested duplicates). paintress_viewer already returns the same block after registering, so call this only when you have a file path and no viewer.',
+      'Project root and its two design-system files (created if missing); paintress_viewer already returns the same block.',
     inputSchema: {
-      path: z.string().optional().describe('Design file or project directory; defaults to the current working directory'),
-      ensure: z.boolean().optional().describe('Create the two files when missing (default true)'),
+      path: z.string().optional().describe('Design file or project dir'),
+      ensure: z.boolean().optional().describe('Create missing files (default true)'),
     },
     run: async (a) => {
       const from = resolve(optStr(a, 'path') ?? process.cwd());
@@ -495,24 +530,24 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_new: {
     description:
-      'Create a design file: a minimal document with one empty board, ready to render/screenshot and fill with insert. Refuses to overwrite unless overwrite=true. A path without an extension gets the default one.',
+      'Create a design file with one empty board; a path without an extension gets the default one.',
     inputSchema: {
-      path: z.string().describe('New document path; a missing extension gets the default one'),
-      name: z.string().optional().describe('Board name (default Board)'),
-      width: z.number().positive().optional().describe('Board width (default 900)'),
-      height: z.number().positive().optional().describe('Board height (default 600)'),
-      fill: z.string().optional().describe('Board background (default #FFFFFF)'),
-      layout: z.enum(['vertical', 'horizontal', 'none']).optional().describe('Child layout (default vertical)'),
-      padding: z.number().optional().describe('Board padding (default 0)'),
-      gap: z.number().optional().describe('Main-axis gap (default 0)'),
-      overwrite: z.boolean().optional().describe('Overwrite when the file exists (default false)'),
+      path: z.string().describe('New document path'),
+      name: z.string().optional(),
+      width: z.number().positive().optional(),
+      height: z.number().positive().optional(),
+      fill: z.string().optional(),
+      layout: z.enum(['vertical', 'horizontal', 'none']).optional(),
+      padding: z.number().optional(),
+      gap: z.number().optional(),
+      overwrite: z.boolean().optional().describe('Overwrite an existing file'),
     },
     run: (a) => newDoc(a),
   },
 
   paintress_doc_info: {
-    description: 'Document summary: version, flavor, node counts, variables, top-level nodes, and a design-system overview including font gaps.',
-    inputSchema: { path: z.string().describe('Design file path') },
+    description: 'Document summary: boards, node counts, variables, design-system overview.',
+    inputSchema: { path: z.string() },
     run: (a) => {
       const path = reqStr(a, 'path');
       return read(path, (ctx) => ({
@@ -556,8 +591,8 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_get: {
-    description: 'Read one node subtree; depth controls how far down (0 = this node only, children elided as ...).',
-    inputSchema: { path: z.string(), id: z.string(), depth: z.number().int().min(0).optional() },
+    description: 'Read one node subtree (depth 0 = the node only).',
+    inputSchema: { path: z.string(), id: z.string(), depth: z.number().int().min(0).optional().describe('0 = this node only') },
     run: (a) =>
       read(reqStr(a, 'path'), (ctx) => {
         const filePath = reqStr(a, 'path');
@@ -589,12 +624,12 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_insert: {
-    description: 'Insert a child node (an id is generated when missing; returns the new id).',
+    description: 'Insert a child node; returns the new id.',
     inputSchema: {
       path: z.string(),
-      parent: z.string().describe("父节点 id，或 'root'"),
+      parent: z.string().describe("parent id or 'root'"),
       node: z.record(z.unknown()),
-      index: z.number().int().min(0).optional(),
+      index: z.number().int().min(0).optional().describe('Index among siblings'),
     },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
@@ -618,7 +653,7 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_move: {
     description: 'Reparent or reorder a node (cycle-checked).',
-    inputSchema: { path: z.string(), id: z.string(), parent: z.string(), index: z.number().int().min(0).optional() },
+    inputSchema: { path: z.string(), id: z.string(), parent: z.string(), index: z.number().int().min(0).optional().describe('Index among siblings') },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
         const id = reqStr(a, 'id');
@@ -629,8 +664,12 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_batch: {
-    description: 'Atomic batch: an array of update/insert/delete/move ops; one failure discards the whole batch.',
-    inputSchema: { path: z.string(), ops: z.array(z.record(z.unknown())) },
+    description:
+      'Atomic update/insert/delete/move array; one failure discards all. Use one call instead of parallel writes to the same file.',
+    inputSchema: {
+      path: z.string(),
+      ops: z.array(z.record(z.unknown())).describe('[{op:"update",id,patch} | {op:"insert",parent,node,index?} | {op:"delete",id} | {op:"move",id,parent,index?}]'),
+    },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
         const raw = a['ops'];
@@ -656,7 +695,8 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_validate: {
-    description: 'Validate a document: structural errors plus semantic warnings (duplicate ids, dangling refs, unknown types, undefined variables, wrong token kinds, font gaps). Project presets count as defined.',
+    description:
+      'Structural errors plus semantic warnings (duplicate ids, dangling refs, undefined vars, wrong token kinds, font gaps).',
     inputSchema: { path: z.string() },
     run: (a) => {
       const path = reqStr(a, 'path');
@@ -676,22 +716,26 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_preset: {
     description:
-      'Project tokens and preset groups in __preset.ptr: designs reference a token as $key. list shows everything; set/remove write one token; seed fills a whole scale (dry-run unless apply:true); set-group defines properties for one node type (values must be $token) that nodes opt into with preset:"<group>".',
+      'Project tokens ($key refs) and preset groups. set takes one token or a tokens array in a single write and replies with changed; seed fills a scale (dry-run unless apply).',
     inputSchema: {
       action: z.enum(['list', 'set', 'remove', 'seed', 'set-group', 'remove-group']),
-      apply: z.boolean().optional().describe('seed only: true writes; default false returns created/skipped only'),
-      path: z.string().optional().describe('Design file or project directory; defaults to the current working directory'),
-      key: z.string().optional().describe('Token key, referenced as $key; required for set/remove'),
-      type: z.enum(['color', 'radius', 'spacing', 'fontSize', 'font']).optional().describe('Token type; required for set'),
-      name: z.string().optional().describe('Human-readable name; defaults to the key'),
-      value: z.string().optional().describe("值：颜色 #RRGGBB（或 #RGB / #RRGGBBAA），倒角/间距写非负数字，字体写字体族；set 必填"),
-      group: z.string().optional().describe('Preset group name; required for set-group/remove-group'),
-      target: z.string().optional().describe('Node type the group applies to (frame/text/rectangle...); required for set-group'),
-      props: z.record(z.string()).optional().describe('Group properties mapped to $tokens, e.g. {"fill":"$color-brand"}; required for set-group'),
+      apply: z.boolean().optional().describe('seed: true writes'),
+      path: z.string().optional().describe('Design file or project dir'),
+      tokens: z.array(z.record(z.unknown())).min(1).optional().describe('Batch set: [{key,type,value,name?}]'),
+      key: z.string().optional().describe('Token key (single set/remove)'),
+      type: z.enum(['color', 'radius', 'spacing', 'fontSize', 'font']).optional().describe('color|radius|spacing|fontSize|font'),
+      name: z.string().optional(),
+      value: z.string().optional().describe('#RRGGBB, a non-negative number, or a font family'),
+      keys: z.array(z.string()).min(1).optional().describe('Batch remove: token keys'),
+      group: z.string().optional().describe('Preset group name'),
+      target: z.string().optional().describe('Node type the group applies to'),
+      props: z.record(z.string()).optional().describe('{prop:"$token"}'),
+      verbose: z.boolean().optional().describe('Also return items and groups'),
     },
     run: (a) => {
       const from = resolve(optStr(a, 'path') ?? process.cwd());
       const action = optStr(a, 'action') ?? 'list';
+      const verbose = a['verbose'] === true;
       if (action === 'seed') {
         const seeded = seedDesignSystem(from, { apply: a['apply'] === true });
         if (seeded.applied) {
@@ -716,46 +760,79 @@ export const TOOLS: Record<string, ToolDef> = {
           if (typeof v !== 'string') throw new Error(`props.${k} 必须是 $token 字符串`);
           clean[k] = v;
         }
-        const res = setPresetGroup(from, { name: reqStr(a, 'group'), target: reqStr(a, 'target'), props: clean });
-        notifyPresetBlast(from, { group: reqStr(a, 'group') });
-        return { ok: true, ...res };
+        const group = reqStr(a, 'group');
+        const target = reqStr(a, 'target');
+        const res = setPresetGroup(from, { name: group, target, props: clean });
+        notifyPresetBlast(from, { group });
+        return presetReply(res.path, [{ group, target }], verbose, () => ({
+          items: listPresets(from).items,
+          groups: res.groups,
+        }));
       }
       if (action === 'remove-group') {
         const group = reqStr(a, 'group');
+        const existed = listPresetGroups(from).groups[group] !== undefined;
         const res = removePresetGroup(from, group);
-        notifyPresetBlast(from, { group });
-        return { ok: true, ...res };
+        if (existed) notifyPresetBlast(from, { group });
+        return presetReply(res.path, existed ? [{ group }] : [], verbose, () => ({
+          items: listPresets(from).items,
+          groups: res.groups,
+        }));
       }
-      const key = reqStr(a, 'key');
       if (action === 'remove') {
-        const items = removePreset(from, key);
-        notifyPresetBlast(from, { token: key });
-        return { ok: true, path: presetPathFor(from), items, groups: listPresetGroups(from).groups };
+        const rawKeys = a['keys'];
+        const keys = Array.isArray(rawKeys) ? rawKeys.map(String) : [reqStr(a, 'key')];
+        if (keys.length === 0 || keys.some((key) => key.trim() === '')) {
+          throw new Error('keys 必须是非空数组，且不能包含空 key');
+        }
+        const res = removePresets(from, keys);
+        if (res.changed.length > 0) notifyPresetBlasts(from, res.changed.map((item) => ({ token: item.key })));
+        return presetReply(
+          res.path === '' ? null : res.path,
+          res.changed.map((item) => ({ key: item.key })),
+          verbose,
+          () => ({ items: res.items, groups: res.groups }),
+        );
       }
-      const type = optStr(a, 'type');
-      if (!isPresetType(type)) throw new Error('type 必须是 color / radius / spacing / fontSize / font');
-      const name = optStr(a, 'name');
-      const items = setPreset(from, {
-        key,
-        type,
-        value: reqStr(a, 'value'),
-        ...(name !== undefined ? { name } : {}),
-      });
-      notifyPresetBlast(from, { token: key });
-      return { ok: true, path: presetPathFor(from), items, groups: listPresetGroups(from).groups };
+      // set：tokens 数组（批量）或单条 key/type/value；两者走同一条一次读一次写的路径
+      const rawTokens = a['tokens'];
+      const inputs =
+        rawTokens !== undefined
+          ? presetTokenInputs(rawTokens)
+          : (() => {
+              const type = optStr(a, 'type');
+              if (!isPresetType(type)) throw new Error('type 必须是 color / radius / spacing / fontSize / font');
+              const name = optStr(a, 'name');
+              return [
+                {
+                  key: reqStr(a, 'key'),
+                  type,
+                  value: reqStr(a, 'value'),
+                  ...(name !== undefined ? { name } : {}),
+                },
+              ];
+            })();
+      const res = setPresets(from, inputs, { indexedErrors: rawTokens !== undefined });
+      notifyPresetBlasts(from, res.changed.map((item) => ({ token: item.key })));
+      return presetReply(
+        res.path,
+        res.changed.map((item) => ({ key: item.key, type: item.type, value: item.value })),
+        verbose,
+        () => ({ items: res.items, groups: res.groups }),
+      );
     },
   },
 
   paintress_font: {
     description:
-      'Project font registry in __preset.ptr: list, add a family, remove, or set the default used by text nodes without fontFamily. system/bundle need a preview fallback; css/file are project-relative paths that must exist; web is a CSS URL.',
+      'Project font registry: list / add / remove / default. system+bundle need preview; css/file must exist; web is a URL.',
     inputSchema: {
       action: z.enum(['list', 'add', 'remove', 'default']),
-      path: z.string().optional().describe('Design file or project directory; defaults to the current working directory'),
-      family: z.string().optional().describe('Real font family name; required for add/remove'),
-      kind: z.enum(['web', 'css', 'file', 'system', 'bundle']).optional().describe('Source kind; required for add'),
-      source: z.string().optional().describe('web: a CSS URL; css/file: a project-relative path'),
-      preview: z.string().optional().describe('Design-time substitute font; required for system/bundle'),
+      path: z.string().optional().describe('Design file or project dir'),
+      family: z.string().optional().describe('Real family name (not a token)'),
+      kind: z.enum(['web', 'css', 'file', 'system', 'bundle']).optional().describe('web|css|file|system|bundle'),
+      source: z.string().optional().describe('web: URL; css/file: project-relative path'),
+      preview: z.string().optional().describe('Substitute font (required for system/bundle)'),
       note: z.string().optional(),
       metrics: z
         .object({
@@ -764,9 +841,8 @@ export const TOOLS: Record<string, ToolDef> = {
           descentOverride: z.string().optional(),
           lineGapOverride: z.string().optional(),
         })
-        .optional()
-        .describe('Metrics overrides for the substitute (CSS font metrics overrides)'),
-      value: z.string().optional().describe('For default: a font token key or a family'),
+        .optional(),
+      value: z.string().optional().describe('Token key or family (default)'),
     },
     run: async (a) => {
       const from = resolve(optStr(a, 'path') ?? process.cwd());
@@ -788,33 +864,41 @@ export const TOOLS: Record<string, ToolDef> = {
         return { ok: true, path, ...registry, families, reports };
       }
       if (action === 'remove') {
-        return { ok: true, ...removeFontEntry(from, reqStr(a, 'family')) };
+        const family = reqStr(a, 'family');
+        const existed = projectFontRegistry(from).registry.families[family] !== undefined;
+        removeFontEntry(from, family);
+        return {
+          ok: true,
+          path: presetPathFor(from),
+          changed: existed ? [{ action: 'remove', family }] : [],
+          count: existed ? 1 : 0,
+        };
       }
       if (action === 'default') {
-        return { ok: true, ...setDefaultFont(from, reqStr(a, 'value')) };
+        const value = reqStr(a, 'value');
+        setDefaultFont(from, value);
+        return { ok: true, path: presetPathFor(from), changed: [{ action: 'default', family: value }], count: 1 };
       }
+      const family = reqStr(a, 'family');
       const kind = reqStr(a, 'kind');
       const source = optStr(a, 'source');
       const preview = optStr(a, 'preview');
       const note = optStr(a, 'note');
       const metrics = a['metrics'];
-      return {
-        ok: true,
-        ...setFontEntry(from, {
-          family: reqStr(a, 'family'),
-          source: { kind, ...(source !== undefined ? { target: source } : {}) },
-          ...(preview !== undefined ? { preview } : {}),
-          ...(note !== undefined ? { note } : {}),
-          ...(metrics !== null && typeof metrics === 'object' ? { metrics: metrics as Record<string, string> } : {}),
-        }),
-      };
+      setFontEntry(from, {
+        family,
+        source: { kind, ...(source !== undefined ? { target: source } : {}) },
+        ...(preview !== undefined ? { preview } : {}),
+        ...(note !== undefined ? { note } : {}),
+        ...(metrics !== null && typeof metrics === 'object' ? { metrics: metrics as Record<string, string> } : {}),
+      });
+      return { ok: true, path: presetPathFor(from), changed: [{ action: 'add', family }], count: 1 };
     },
   },
 
   paintress_audit: {
-    description:
-      'Read-only design-system audit: literals that could be $tokens, orphan tokens, unused or dangling preset groups. It only reports — you and the human decide what to change.',
-    inputSchema: { path: z.string().describe('Design file path (project presets are read from its project)') },
+    description: 'Read-only design-system audit: literals that could be tokens, orphan tokens, unused groups.',
+    inputSchema: { path: z.string() },
     run: (a) => {
       const path = reqStr(a, 'path');
       const loaded = loadDoc(path);
@@ -832,11 +916,11 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_establish: {
     description:
-      'Propose $tokens from repeated literals (colors/radii/spacing) and preset groups from same-type nodes sharing a property set. Dry-run unless apply:true, which writes __preset.ptr and rewrites matched nodes to references.',
+      'Propose tokens and preset groups from repeated literals; dry-run unless apply, which writes __preset.ptr and rewrites matched nodes.',
     inputSchema: {
-      path: z.string().describe('Design file path'),
-      apply: z.boolean().optional().describe('true writes the preset file and rewrites nodes; default false only suggests'),
-      minUses: z.number().int().min(2).optional().describe('Minimum occurrences for a candidate; default 2'),
+      path: z.string(),
+      apply: z.boolean().optional().describe('true writes and rewrites nodes'),
+      minUses: z.number().int().min(2).optional().describe('Min occurrences (default 2)'),
     },
     run: (a) => {
       const path = reqStr(a, 'path');
@@ -852,14 +936,14 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_adjust: {
     description:
-      'Preview the blast radius of changing a token (key) or one group property (group+prop): dry-run returns affected nodes with before->after. apply:true writes __preset.ptr only — designs follow through their references.',
+      'Preview the nodes a token (key) or group prop change would affect; apply writes __preset.ptr only.',
     inputSchema: {
-      path: z.string().describe('Design file path (project presets are read from its project)'),
+      path: z.string(),
       key: z.string().optional().describe('Token key to change'),
-      group: z.string().optional().describe('Preset group to change'),
-      prop: z.string().optional().describe('Group property to change (with group)'),
-      value: z.string().describe('New value: #RRGGBB for colors, a number for dimensions, a family for fonts'),
-      apply: z.boolean().optional().describe('true writes the preset file; default false only previews'),
+      group: z.string().optional().describe('Preset group'),
+      prop: z.string().optional().describe('Group property (with group)'),
+      value: z.string().describe('New value'),
+      apply: z.boolean().optional().describe('true writes the preset file'),
     },
     run: (a) => {
       const path = reqStr(a, 'path');
@@ -890,13 +974,13 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_component: {
     description:
-      'Project component library in __components.ptr: look here before drawing anything reusable. list returns reusable components; insert copies one into a design (fresh ids, no live link); add registers a design subtree as a component.',
+      'Project component library: list, insert a copy into a design (fresh ids, no live link), add a subtree as a component.',
     inputSchema: {
       action: z.enum(['list', 'insert', 'add']),
-      path: z.string().optional().describe('Design file or project directory; for insert this is the target design'),
-      id: z.string().optional().describe('Component id; required for insert'),
-      parent: z.string().optional().describe("插到哪个父节点，默认 'root'"),
-      index: z.number().int().min(0).optional(),
+      path: z.string().optional().describe('Design file or project dir; for insert this is the target design'),
+      id: z.string().optional().describe('Component id'),
+      parent: z.string().optional().describe("parent id or 'root'"),
+      index: z.number().int().min(0).optional().describe('Index among siblings'),
     },
     run: (a) => {
       const action = optStr(a, 'action') ?? 'list';
@@ -975,11 +1059,11 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_convert: {
     description:
-      'Convert a .pen file to .ptr (fresh fileToken; source untouched; refuses to overwrite unless overwrite:true). The flavors are identical today, but .ptr may evolve.',
+      'Convert .pen to .ptr (fresh fileToken; source untouched; refuses to overwrite unless overwrite=true).',
     inputSchema: {
       path: z.string().describe('Source .pen path'),
-      out: z.string().optional().describe('Target .ptr path; defaults to the source with .ptr extension'),
-      overwrite: z.boolean().optional().describe('Overwrite an existing target (default false)'),
+      out: z.string().optional().describe('Target path (default: same name, .ptr)'),
+      overwrite: z.boolean().optional().describe('Replace an existing target'),
     },
     run: (a) => {
       const source = reqStr(a, 'path');
@@ -1016,11 +1100,11 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_render: {
     description:
-      'Render a design to a standalone HTML file (every node keeps data-node-id) — the artifact a human opens. Project fonts come from the registry; embedFonts inlines file fonts.',
+      'Render to a standalone HTML file (every node keeps data-node-id) — the artifact a human opens.',
     inputSchema: {
       path: z.string(),
       out: z.string().describe('Output .html path'),
-      embedFonts: z.boolean().optional().describe('Inline file-source fonts as data URIs (default false)'),
+      embedFonts: z.boolean().optional().describe('Inline file fonts as data URIs'),
     },
     run: (a) => {
       const out = reqStr(a, 'out');
@@ -1061,12 +1145,12 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_screenshot: {
     description:
-      'Screenshot a design to PNG for your own review. scale 0.2-2, default 0.8 (agent-review size); either edge is capped at 8192px. Pass board to capture one board instead of the whole canvas. Needs local Chrome/Chromium or PTR_BROWSER.',
+      'Screenshot to PNG for your own review; scale 0.2-2 (default 0.8), pass board for one board instead of the whole canvas.',
     inputSchema: {
       path: z.string(),
       out: z.string().describe('Output .png path'),
-      scale: z.number().min(0.2).max(2).optional().describe('Pixel scale 0.2-2, default 0.8; 1x = board design pixels (the viewer 1:1)'),
-      board: z.string().optional().describe('Capture one board by id or name; an ambiguous name errors and lists candidates'),
+      scale: z.number().min(0.2).max(2).optional().describe('0.2-2, default 0.8; 1x = design pixels'),
+      board: z.string().optional().describe('Board id or name'),
     },
     run: async (a) => {
       const browser = findBrowser();
@@ -1091,9 +1175,9 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_clear_changes: {
     description:
-      'Stop the change highlight (pulsing gold ring) once editing is done so the user sees the final design; the open viewer updates instantly. It also fades by itself 3 minutes after the last write.',
+      'Stop the change highlight once a round is done so the human sees the final design.',
     inputSchema: {
-      path: z.string().describe('Design file whose highlight to clear (.ptr / .pen)'),
+      path: z.string().describe('Design file whose highlight to clear'),
     },
     run: async (a) => {
       const path = optStr(a, 'path');
@@ -1111,10 +1195,10 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_marks: {
     description:
-      'Read or clear the node marks for this session: clicking a node in the viewer assigns #1 #2...; returns the #N -> node id mapping so the conversation can refer to it (e.g. "make #1 blue").',
+      'Read or clear the viewer click markers: #N -> node id, so "make #1 blue" resolves to one node in one file.',
     inputSchema: {
-      project: z.string().optional().describe('Project name; omit to return marks from all projects'),
-      action: z.enum(['list', 'clear']).optional().describe('Default: list'),
+      project: z.string().optional().describe('Project name (default: all)'),
+      action: z.enum(['list', 'clear']).optional().describe('list (default) or clear'),
     },
     run: async (a) => {
       if (!isDaemonRunning()) {

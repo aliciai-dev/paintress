@@ -65,6 +65,7 @@ paintress install pi cursor # or only the ones you name
 
 ```text
 paintress mcp                                              start the stdio MCP server
+paintress help [command]                                   usage + examples for one command (same as <cmd> --help)
 paintress new <file> [--name n] [--width n] [--height n] [--fill c]
                       [--layout vertical|horizontal|none] [--padding n] [--gap n] [--force]
                                                            create a design file (one empty board)
@@ -99,6 +100,8 @@ paintress install [client...] [--dry-run]               write MCP config entries
 paintress doctor                                        show client configuration state
 paintress mcp-config <client>                           print the config snippet for one client
 ```
+
+One writer per file: two processes writing the same document collide. paintress retries such a write up to 3 times and then reports a file-changed error with the next step — send writes one at a time, or put them in one `batch` / `tokens` call.
 
 ## Viewer
 
@@ -138,6 +141,8 @@ One source of truth per project, so a change lands everywhere instead of on one 
 - **Fonts** are registered per family with a source (`web` CSS URL, a project `css`/`file`, a `system` font, or `bundle` for app-only fonts) and, when the source cannot be verified, a design-time `preview`. Every read reports which families loaded and which fell back.
 
 `paintress_preset seed` (dry-run by default) fills a coherent starter scale — 27 tokens, 6 preset groups and the two web fonts. `audit` finds drift, `establish` proposes tokens from repeated values, and `adjust` shows the blast radius before changing anything.
+
+A write replies with `changed` only — the token list it touched. Pass `verbose: true` (MCP) or `--verbose` (CLI) when you really need the full list back; otherwise `list` is the call for that.
 
 ## Environment variables
 

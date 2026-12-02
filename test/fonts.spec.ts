@@ -106,6 +106,35 @@ describe('字体注册表', () => {
     setDefaultFont(root, 'font-ui');
     expect(projectFontRegistry(root).registry.default).toBe('font-ui');
   });
+
+  it('font 工具写动作只回 changed，不回吐整个注册表', async () => {
+    const family = 'Reply Review Font';
+    const added = (await TOOLS['paintress_font']!.run({
+      action: 'add',
+      path: root,
+      family,
+      kind: 'system',
+      preview: 'system-ui',
+    })) as { changed: { action: string; family: string }[]; count: number; families?: unknown };
+    expect(added.changed).toEqual([{ action: 'add', family }]);
+    expect(added.count).toBe(1);
+    expect(added.families).toBeUndefined();
+
+    const defaulted = (await TOOLS['paintress_font']!.run({ action: 'default', path: root, value: family })) as {
+      changed: unknown[];
+      families?: unknown;
+    };
+    expect(defaulted.changed).toEqual([{ action: 'default', family }]);
+    expect(defaulted.families).toBeUndefined();
+
+    const removed = (await TOOLS['paintress_font']!.run({ action: 'remove', path: root, family })) as {
+      changed: unknown[];
+      families?: unknown;
+    };
+    expect(removed.changed).toEqual([{ action: 'remove', family }]);
+    expect(removed.families).toBeUndefined();
+    expect(projectFontRegistry(root).registry.families[family]).toBeUndefined();
+  });
 });
 
 describe('渲染计划', () => {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { isDirectExecution, parseArgv, main } from '../src/cli.js';
+import { isDirectExecution, parseArgv, main, UnknownFlagError } from '../src/cli.js';
 import { findBrowser } from '../src/shot/screenshot.js';
 
 describe('版本输出', () => {
@@ -53,8 +53,20 @@ describe('parseArgv', () => {
     });
   });
 
-  it('未知标志返回 null', () => {
-    expect(parseArgv(['query', 'a.pen', '--bogus'])).toBeNull();
+  it('未知标志抛错，并带上该看哪条命令的帮助', () => {
+    expect(() => parseArgv(['query', 'a.pen', '--bogus'])).toThrow(UnknownFlagError);
+    try {
+      parseArgv(['query', 'a.pen', '--bogus']);
+    } catch (cause) {
+      expect((cause as UnknownFlagError).flag).toBe('bogus');
+      expect((cause as UnknownFlagError).cmd).toBe('query');
+    }
+    // 子动作优先：`preset set … --bogus` 应该指向 `preset set`，不是光秃的 preset
+    try {
+      parseArgv(['preset', 'set', 'design/', 'k', 'color', '#fff', '--bogus']);
+    } catch (cause) {
+      expect((cause as UnknownFlagError).cmd).toBe('preset set');
+    }
   });
 
   it('空参数返回 null', () => {
@@ -140,8 +152,87 @@ describe('main 冒烟（临时副本）', () => {
     expect([0, 1]).toContain(code);
   });
 
+  it('preset remove 缺 key 时明确报用法，不静默成功', async () => {
+    expect(await main(['preset', 'remove', tmp])).toBe(1);
+    const errors = console.error as unknown as { mock: { calls: unknown[][] } };
+    expect(String(errors.mock.calls.at(-1)?.[0])).toContain('paintress preset remove <dir> <key...>');
+  });
+
+  it('preset remove 接受任意多个 key，不在第四个截断', async () => {
+    const tokens = ['review-a', 'review-b', 'review-c', 'review-d'].map((key) => ({ key, type: 'color', value: '#123456' }));
+    expect(await main(['preset', 'set', tmp, JSON.stringify(tokens)])).toBe(0);
+    expect(await main(['preset', 'remove', tmp, 'review-a', 'review-b', 'review-c', 'review-d'])).toBe(0);
+    const printed = log.mock.calls.at(-1)?.[0] as string;
+    const payload = JSON.parse(printed) as { changed: { key: string }[]; count: number };
+    expect(payload.count).toBe(4);
+    expect(payload.changed.map((item) => item.key)).toEqual(['review-a', 'review-b', 'review-c', 'review-d']);
+  });
+
   it('attach/unwatch 同理：缺参数才报用法', async () => {
     expect(await main(['attach'])).toBe(1);
     expect(await main(['unwatch'])).toBe(1);
+  });
+});
+
+describe('拉取式帮助（--help / help）', () => {
+  const run = async (argv: string[]): Promise<{ code: number; out: string; err: string }> => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((v: unknown) => void out.push(String(v)));
+    const error = vi.spyOn(console, 'error').mockImplementation((v: unknown) => void err.push(String(v)));
+    try {
+      const code = await main(argv);
+      return { code, out: out.join('\n'), err: err.join('\n') };
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+  };
+
+  it('paintress help：总览列出顶层命令，退出 0', async () => {
+    const res = await run(['help']);
+    expect(res.code).toBe(0);
+    expect(res.out).toContain('paintress <command>');
+    expect(res.out).toContain('preset');
+    expect(res.out).toContain('shot');
+    // 总览只列一级命令，不把子动作铺开
+    expect(res.out).not.toContain('preset set');
+  });
+
+  it('子命令 --help 打出自己的块，退出 0', async () => {
+    for (const argv of [
+      ['preset', '--help'],
+      ['preset', 'set', '--help'],
+      ['insert', '--help'],
+      ['new', '--help'],
+    ]) {
+      const res = await run(argv);
+      expect(res.code, argv.join(' ')).toBe(0);
+      expect(res.out, argv.join(' ')).toContain('usage:');
+    }
+    const setHelp = await run(['preset', 'set', '--help']);
+    // 两种形态都要在帮助里，否则 agent 还是得猜位置参数顺序
+    expect(setHelp.out).toContain('<key> <color|radius|spacing|fontSize|font> <value>');
+    expect(setHelp.out).toContain('<tokens-json>');
+  });
+
+  it('位置参数不干扰定位：query a.pen --help 看的是 query', async () => {
+    const res = await run(['query', 'a.pen', '--help']);
+    expect(res.code).toBe(0);
+    expect(res.out).toContain('paintress query');
+    expect(res.out).not.toContain('paintress new');
+  });
+
+  it('未知标志：打该命令的用法，退出 2', async () => {
+    const res = await run(['query', 'a.pen', '--nope']);
+    expect(res.code).toBe(2);
+    expect(res.err).toContain('未知标志：--nope');
+    expect(res.err).toContain('paintress query');
+  });
+
+  it('未知命令的帮助：明说没有这条命令，退出 2', async () => {
+    const res = await run(['help', 'nonsense']);
+    expect(res.code).toBe(2);
+    expect(res.out).toContain('没有这条命令');
   });
 });

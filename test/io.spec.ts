@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { loadDoc, saveDoc, serializeDoc, FileChangedError } from '../src/index.js';
+import { loadDoc, saveDoc, serializeDoc, FileChangedError, retryOnFileChange } from '../src/index.js';
 
 const fixtures = join(import.meta.dirname, 'fixtures');
 let tmp: string;
@@ -114,5 +114,72 @@ describe('saveDoc：ptr 风味与安全', () => {
     reloaded.doc.variables = undefined;
     saveDoc(dst, reloaded.doc, { flavor: 'pen', expectedMtimeMs: reloaded.mtimeMs, backupDir: dir });
     expect(readFileSync(join(dir, 'backed.pen'), 'utf8')).toBe(original);
+  });
+});
+
+describe('写冲突重试（retryOnFileChange）', () => {
+  /** 把 mtime 往前推，模拟「另一个进程刚写过」 */
+  const touch = (path: string): void => {
+    const next = new Date(Date.now() + 2000);
+    utimesSync(path, next, next);
+  };
+
+  it('别的进程插在 load 与 save 之间：重试后两边改动都在', () => {
+    const dst = join(tmp, 'retry-ok.pen');
+    const loaded = loadDoc(join(fixtures, 'basic.pen'));
+    saveDoc(dst, loaded.doc, { flavor: 'pen' });
+
+    let attempt = 0;
+    const rounds = retryOnFileChange(() => {
+      attempt += 1;
+      const current = loadDoc(dst);
+      if (attempt === 1) {
+        // 模拟另一个写者：改内容 + 推 mtime，使本次 save 的 expectedMtimeMs 失效
+        writeFileSync(dst, serializeDoc({ ...current.doc, variables: { 'from-other': { type: 'string', value: 'x' } } }));
+        touch(dst);
+      }
+      current.doc.children.push({
+        type: 'rectangle',
+        id: `mine-${attempt}`,
+        name: 'mine',
+        width: 10,
+        height: 10,
+      } as never);
+      saveDoc(dst, current.doc, { flavor: 'pen', expectedMtimeMs: current.mtimeMs });
+      return attempt;
+    });
+
+    expect(rounds).toBe(2); // 第一次被拒，第二次成功
+    const after = loadDoc(dst).doc;
+    expect(after.variables?.['from-other']).toMatchObject({ value: 'x' }); // 别人的改动没被覆盖
+    expect(after.children.some((c) => (c as Record<string, unknown>)['id'] === 'mine-2')).toBe(true);
+  });
+
+  it('持续被抢写：3 次后放弃，文案给出下一步', () => {
+    const dst = join(tmp, 'retry-fail.pen');
+    const loaded = loadDoc(join(fixtures, 'basic.pen'));
+    saveDoc(dst, loaded.doc, { flavor: 'pen' });
+
+    let attempts = 0;
+    expect(() =>
+      retryOnFileChange(() => {
+        attempts += 1;
+        const current = loadDoc(dst);
+        touch(dst);
+        saveDoc(dst, current.doc, { flavor: 'pen', expectedMtimeMs: current.mtimeMs });
+      }),
+    ).toThrow(/稍后重试/);
+    expect(attempts).toBe(3);
+  });
+
+  it('不重试别的错误：校验类错误立刻上抛', () => {
+    let attempts = 0;
+    expect(() =>
+      retryOnFileChange(() => {
+        attempts += 1;
+        throw new Error('结构校验失败');
+      }),
+    ).toThrow(/结构校验失败/);
+    expect(attempts).toBe(1);
   });
 });

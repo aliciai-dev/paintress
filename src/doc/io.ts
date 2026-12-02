@@ -18,10 +18,56 @@ export interface LoadedDoc {
 const GENERATOR = `paintress/${VERSION}`;
 
 export class FileChangedError extends Error {
-  constructor(public readonly path: string) {
-    super(`文件在读入后被其他程序修改，拒绝覆盖：${path}`);
+  /**
+   * @param attempts 已经尝试过的次数（含第一次）。给定时按「重试后仍冲突」措词，
+   *   文案里必须留下一步：同文件只允许一个写者，冲突是可重试的。
+   */
+  constructor(public readonly path: string, opts: { attempts?: number } = {}) {
+    const retried = opts.attempts !== undefined && opts.attempts > 1;
+    super(
+      retried
+        ? `文件在读入后被其他程序修改，已重试 ${opts.attempts} 次仍拒绝覆盖：${path}\n另一个进程正在写同一份文件（同文件只允许一个写者）；稍后重试一次。`
+        : `文件在读入后被其他程序修改，拒绝覆盖：${path}\n另一个进程刚写过它（同文件只允许一个写者）；重试一次即可。`,
+    );
     this.name = 'FileChangedError';
   }
+}
+
+export interface RetryOptions {
+  /** 总尝试次数（含第一次）；默认 3 */
+  attempts?: number;
+  /** 每次重试前的随机抖动上限（ms）；默认 20 */
+  jitterMs?: number;
+}
+
+/** 同步睡眠：写路径全同步，改成异步会把 project.ts / album.ts / CLI 一并变 Promise */
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* 环境不支持 SharedArrayBuffer：不睡，直接重试 */
+  }
+}
+
+/**
+ * 单文件写冲突重试：闭包必须自己重新 loadDoc，重试才有意义（这里不缓存任何文档）。
+ * 只重试 FileChangedError —— 校验失败之类的错误照原样立刻上抛。
+ */
+export function retryOnFileChange<T>(fn: () => T, opts: RetryOptions = {}): T {
+  const attempts = Math.max(1, Math.floor(opts.attempts ?? 3));
+  const jitter = Math.max(0, Math.floor(opts.jitterMs ?? 20));
+  let last: FileChangedError | null = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return fn();
+    } catch (cause) {
+      if (!(cause instanceof FileChangedError)) throw cause;
+      last = cause;
+      if (i + 1 < attempts) sleepSync(1 + Math.floor(Math.random() * jitter));
+    }
+  }
+  throw new FileChangedError(last?.path ?? '', { attempts });
 }
 
 /** 探测格式风味：.ptr 扩展名或含 x-paintress 键 → ptr */

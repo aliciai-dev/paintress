@@ -2,34 +2,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { VERSION } from '../shared/version.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { TOOLS } from './tools.js';
+import { INSTRUCTIONS } from './instructions.js';
 import { autoRegister, closeViewerHandles, ensureViewer } from '../web/autoregister.js';
 
 const SERVER_NAME = 'paintress';
 const SERVER_VERSION = VERSION;
 
-/**
- * 连接时交给客户端模型的使用说明（MCP initialize 的 instructions）。
- * 头号规则是「作画前把查看器拉起来」——人看不到进程状态，agent 不等提醒就该做。
- *
- * 写法纪律（operator 2026-11-14）：**只说「跑 `paintress web`」就结章**。
- * 不开窗、不指 URL、不让人去打开浏览器 —— 窗口是程序的事（openBrowser），
- * 提示词里多一句「你自己去开浏览器」就必然会在 WSL 里开到错的那一个。
- */
-const INSTRUCTIONS = `paintress is a design tool for AI agents: design files are JSON, edited through tools and rendered by a local viewer.
-
-VIEWER — the human only sees your work in the viewer:
-- Run \`paintress web\` before the first write of a drawing session, do not wait to be asked: it is idempotent (reuses a running viewer, returns its pid/port/URL) and returns immediately.
-- The window is the command's job: never launch a browser or start a process for it. MCP equivalent \`paintress_viewer\` returns the same URL; append \`?file=<relative path>\` to deep-link one document.
-- When you stop editing, call \`paintress_clear_changes\` so the change highlight stops and the human sees the final design.
-
-WORKFLOW: \`paintress_new\` → \`paintress_query\`/\`paintress_get\` for real node ids (never invent them) → \`paintress_update\`/\`insert\`/\`move\`/\`delete\` or \`paintress_batch\` → \`paintress_validate\` → \`paintress_screenshot\` to check the result with your own eyes. \`#1\` in the conversation is a viewer click marker: resolve it with \`paintress_marks\`.
-
-DESIGN SYSTEM — one source of truth; reference, do not paste:
-- \`paintress_viewer\` returns the project root and its two files; never create \`__preset.ptr\` / \`__components.ptr\` yourself.
-- \`paintress_preset list\` before the first shape (empty → seed or set), reference tokens as \`$key\`; \`paintress_component list\` before building a button/card/input, and \`add\` once a shape repeats; \`paintress_font list\` for families — text without one is a reported gap.
-- After a batch run \`paintress_validate\`: it reports design-system drift, wrong token kinds and font gaps.`;
-
-/** 写操作前补一次查看器：这是「光画不开 web」的兜底网，不靠 agent 自觉 */
 const WRITE_TOOLS = new Set([
   'paintress_new',
   'paintress_update',

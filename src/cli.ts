@@ -21,50 +21,14 @@ import {
   type LaunchCommand,
 } from './integrations/clients.js';
 import { applyPlan, planJsonMerge, readConfig } from './integrations/install.js';
+import { hasUsage, renderHelp, TOP_USAGE } from './usage.js';
 import { VERSION } from './shared/version.js';
 
 /**
  * paintress CLI —— 与 MCP 共享同一套工具 handler。
- * 用法：
- *   paintress mcp                                    启动 stdio MCP server
- *   paintress new <file> [--name n] [--width n] [--height n] [--fill c] [--layout l] [--force]
- *   paintress convert <file.pen> [out.ptr] [--force]   把 .pen 转成 .ptr（源文件不动）
- *   paintress project [dir]                          项目根与两个关键文件（按需创建）
- *   paintress info <file>
- *   paintress query <file> [--type t] [--name n] [--regex] [--id i] [--reusable]
- *   paintress get <file> <id> [--depth n]
- *   paintress update <file> <id> '<patch-json>'
- *   paintress insert <file> <parent> '<node-json>' [--index n]
- *   paintress delete <file> <id>
- *   paintress move <file> <id> <parent> [--index n]
- *   paintress batch <file> '<ops-json>'
- *   paintress render <file> <out.html> [--embed-fonts]
- *   paintress shot <file> <out.png> [--scale 0.2..2] [--board id|name]   (缺省 0.8)
- *   paintress validate <file>
- *   paintress audit <file>                            画谱审计（只读）
- *   paintress establish <file> [--apply] [--min-uses n]  提取候选（默认只给建议）
- *   paintress adjust <file> --key k --value v [--apply]  改 token；或 --group g --prop p
- *   paintress preset list [dir]                       项目预设列表
- *   paintress preset set <dir> <key> <type> <value>   写一条预设（type: color|radius|spacing|fontSize|font）
- *   paintress preset seed <dir> [--apply]             补齐整套尺度（默认 dry-run）
- *   paintress preset groups [dir]                     列出 preset 组（谱式）
- *   paintress preset set-group <dir> <组名> <target> '<props-json>'
- *   paintress preset remove-group <dir> <组名>
- *   paintress preset remove <dir> <key>               删一条预设
- *   paintress component list [dir]                    项目组件库列表
- *   paintress component insert <file> <id>            把组件复制进设计稿
- *   paintress component add <file> <id>               把设计稿子树上收为组件
- *   paintress web [--port n] [--bind auto|loopback|all] [--idle ms] [--foreground]  确保 web 在跑，立刻返回（幂等）
- *   paintress web --foreground                       占住终端跑（日志直接可见）
- *   paintress ping                                    检查 web 是否在运行
- *   paintress status                                  查看已注册项目
- *   paintress watch <name> <dir> [--depth n] [--force]   注册要跟踪的目录
- *   paintress unwatch <name>                          移除项目
- *   paintress attach <name>                           保持连接作为存活信号
- *   paintress stop                                    停止 web
- *   paintress mcp-config <client>                     打印某客户端的 MCP 配置片段
- *   paintress install [client...] [--dry-run]         把 paintress 写进各客户端配置
- *   paintress doctor                                  检查各客户端配置状态
+ *
+ * 命令语法不写在这里：唯一事实来源是 `src/usage.ts`（`paintress help` 打印它）。
+ * 以前这段注释就是全部手册，但它永远不会被打印，于是 `preset set` 的参数顺序只能靠猜。
  */
 
 export interface ParsedCommand {
@@ -73,11 +37,45 @@ export interface ParsedCommand {
   flags: Record<string, string | boolean>;
 }
 
+/** 未知 flag：带上「该看哪条命令的帮助」，否则调用方只能拿到一句扁平的总览 */
+export class UnknownFlagError extends Error {
+  constructor(
+    public readonly flag: string,
+    /** 已经解析到的事件目标：`preset set` 这种两级名优先，否则一级命令 */
+    public readonly cmd: string,
+  ) {
+    super(`未知标志：--${flag}`);
+    this.name = 'UnknownFlagError';
+  }
+}
+
+/**
+ * `--help` / `-h` / `help` 的目标：undefined = 本次不是 help 调用；null = 总览；
+ * 字符串 = 要看哪条命令（`preset set` 这种两级名会被优先猜中）。
+ */
+export function helpTargetOf(argv: string[]): string | null | undefined {
+  const wordsUpTo = (tokens: string[]): string[] => tokens.filter((a) => !a.startsWith('-'));
+  if (argv[0] === 'help') {
+    const words = wordsUpTo(argv.slice(1));
+    if (words.length === 0) return null;
+    const two = words.slice(0, 2).join(' ');
+    if (words.length >= 2 && hasUsage(two)) return two;
+    return words[0] as string;
+  }
+  const idx = argv.findIndex((a) => a === '--help' || a === '-h');
+  if (idx < 0) return undefined;
+  const words = wordsUpTo(argv.slice(0, idx));
+  if (words.length === 0) return null;
+  const two = words.slice(0, 2).join(' ');
+  if (words.length >= 2 && hasUsage(two)) return two;
+  return words[0] as string;
+}
+
 const NO_OPEN_FLAG = 'no-open';
 
-const FLAG_KEYS = new Set(['type', 'name', 'regex', 'id', 'reusable', 'depth', 'index', 'scale', 'port', 'bind', 'idle', 'foreground', 'daemon', 'dry-run', 'opencode-layout', 'width', 'height', 'fill', 'layout', 'padding', 'gap', 'force', 'board', 'parent', 'apply', 'min-uses', 'key', 'group', 'prop', 'value', 'preview', 'note', 'metrics', 'embed-fonts', NO_OPEN_FLAG]);
+const FLAG_KEYS = new Set(['type', 'name', 'regex', 'id', 'reusable', 'depth', 'index', 'scale', 'port', 'bind', 'idle', 'foreground', 'daemon', 'dry-run', 'opencode-layout', 'width', 'height', 'fill', 'layout', 'padding', 'gap', 'force', 'board', 'parent', 'apply', 'min-uses', 'key', 'group', 'prop', 'value', 'preview', 'note', 'metrics', 'embed-fonts', 'verbose', NO_OPEN_FLAG]);
 /** `daemon` 只是历史别名：默认行为已经是后台，留着不报错 */
-const BOOLEAN_FLAGS = new Set(['regex', 'reusable', 'foreground', 'daemon', 'dry-run', 'force', 'apply', 'embed-fonts', NO_OPEN_FLAG]);
+const BOOLEAN_FLAGS = new Set(['regex', 'reusable', 'foreground', 'daemon', 'dry-run', 'force', 'apply', 'embed-fonts', 'verbose', NO_OPEN_FLAG]);
 
 /** 纯函数：argv → 命令 + 位置参数 + 标志（可单测） */
 export function parseArgv(argv: string[]): ParsedCommand | null {
@@ -89,7 +87,11 @@ export function parseArgv(argv: string[]): ParsedCommand | null {
     const tok = rest[i] as string;
     if (tok.startsWith('--')) {
       const key = tok.slice(2);
-      if (!FLAG_KEYS.has(key)) return null; // 未知标志直接判非法
+      // 未知标志直接抛：main 据此打印**这条命令**的用法，而不是笼统的顶层一行
+      if (!FLAG_KEYS.has(key)) {
+        const two = `${cmd} ${positionals[0] ?? ''}`.trim();
+        throw new UnknownFlagError(key, positionals.length > 0 && hasUsage(two) ? two : cmd);
+      }
       const next = rest[i + 1];
       if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
@@ -241,9 +243,28 @@ export async function main(argv: string[]): Promise<number> {
     console.log(`paintress ${VERSION}`);
     return 0;
   }
-  const parsed = parseArgv(argv);
+  // help 必须在 parseArgv 之前：--help 不是业务 flag，白名单里本来就没有它
+  const helpTarget = helpTargetOf(argv);
+  if (helpTarget !== undefined) {
+    console.log(renderHelp(helpTarget ?? undefined));
+    if (helpTarget === null) return 0;
+    return hasUsage(helpTarget) ? 0 : 2;
+  }
+  const parsed = (() => {
+    try {
+      return parseArgv(argv);
+    } catch (cause) {
+      if (cause instanceof UnknownFlagError) {
+        console.error(cause.message);
+        console.error(`\n${renderHelp(cause.cmd)}`);
+        return null;
+      }
+      throw cause;
+    }
+  })();
   if (!parsed) {
-    console.error('用法：paintress <mcp|web|ping|status|watch|unwatch|attach|stop|new|info|query|get|update|insert|delete|move|batch|render|shot|validate|audit|establish|adjust|install|doctor|mcp-config> ...（版本：paintress --version）');
+    // 空参数 / 未知标志：帮助永远打得出来，但不是成功退出
+    if (argv.length === 0) console.error(renderHelp());
     return 2;
   }
   const { cmd, positionals, flags } = parsed;
@@ -522,20 +543,40 @@ export async function main(argv: string[]): Promise<number> {
         if (!a1 || !a2) throw new Error('用法：paintress preset remove-group <dir> <组名>');
         out = await call('paintress_preset', { action: 'remove-group', path: a1, group: a2 });
       } else if (action === 'set') {
-        if (!a1 || !a2 || !positionals[3] || !positionals[4]) {
-          throw new Error('用法：paintress preset set <dir> <key> <color|radius|spacing|fontSize|font> <value> [--name 名称]');
+        const verbose = flags['verbose'] === true ? { verbose: true } : {};
+        if (a1 === undefined) {
+          throw new Error("用法：paintress preset set <dir> <key> <color|radius|spacing|fontSize|font> <value> | <dir> '<tokens-json>'");
+        }
+        // 两种形态：位置参数写一条；第二个位置参数是 JSON 数组就批量（一次读一次写）
+        if (a2 !== undefined && a2.trimStart().startsWith('[')) {
+          const tokens = parseJson<unknown[]>(a2, 'tokens');
+          if (!Array.isArray(tokens)) throw new Error('tokens 必须是数组');
+          out = await call('paintress_preset', { action: 'set', path: a1, tokens, ...verbose });
+        } else if (a2 !== undefined && positionals[3] !== undefined && positionals[4] !== undefined) {
+          out = await call('paintress_preset', {
+            action: 'set',
+            path: a1,
+            key: a2,
+            type: positionals[3],
+            value: positionals[4],
+            ...(flagStr(flags, 'name') !== undefined ? { name: flagStr(flags, 'name') } : {}),
+            ...verbose,
+          });
+        } else {
+          throw new Error(
+            "用法：paintress preset set <dir> <key> <color|radius|spacing|fontSize|font> <value> | <dir> '<tokens-json>'",
+          );
+        }
+      } else if (action === 'remove') {
+        if (a1 === undefined || positionals.length < 3) {
+          throw new Error('用法：paintress preset remove <dir> <key...>');
         }
         out = await call('paintress_preset', {
-          action: 'set',
+          action: 'remove',
           path: a1,
-          key: a2,
-          type: positionals[3],
-          value: positionals[4],
-          ...(flagStr(flags, 'name') !== undefined ? { name: flagStr(flags, 'name') } : {}),
+          keys: positionals.slice(2),
+          ...(flags['verbose'] === true ? { verbose: true } : {}),
         });
-      } else if (action === 'remove') {
-        if (!a1 || !a2) throw new Error('用法：paintress preset remove <dir> <key>');
-        out = await call('paintress_preset', { action: 'remove', path: a1, key: a2 });
       } else {
         throw new Error(`未知 preset 动作：${action}（list / set / remove / seed / set-group / remove-group）`);
       }
@@ -764,7 +805,7 @@ export async function main(argv: string[]): Promise<number> {
         break;
       }
       default:
-        console.error(`未知子命令：${cmd}`);
+        console.error(`未知子命令：${cmd}\n\n${TOP_USAGE}`);
         return 2;
     }
     console.log(JSON.stringify(out, null, 2));

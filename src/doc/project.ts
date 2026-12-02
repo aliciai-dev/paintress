@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, type Dirent } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { loadDoc, saveDoc } from './io.js';
+import { loadDoc, saveDoc, retryOnFileChange } from './io.js';
 import { PEN_DOC_VERSION, type PenDocument } from '../schema/index.js';
 import { PRESET_TYPES, presetGroupsOf, isNumericPresetValue, isPresetType, type PresetGroup, type PresetType } from './presets.js';
 import { fontRegistryOf, isFontSourceKind, type FontEntry, type FontRegistry } from './fonts.js';
@@ -153,7 +153,7 @@ export function findNestedProjectFiles(root: string, maxDepth = 4): string[] {
   const out: string[] = [];
   const walk = (dir: string, depth: number): void => {
     if (depth > maxDepth) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -225,19 +225,17 @@ function presetKindOf(key: string, doc: PenDocument): PresetType | null {
   return null;
 }
 
-/** 读预设文件；不存在返回 null。结构错误直接抛出（带路径上下文） */
-export function readPresetFile(path: string): PresetFile | null {
-  if (!existsSync(path)) return null;
-  const loaded = loadDoc(path);
+/** 从内存文档生成面板/回执用的 token 列表；与 readPresetFile 共用，避免写后为回执再读一次 */
+function presetItemsOf(doc: PenDocument): PresetItem[] {
   const items: PresetItem[] = [];
-  for (const [key, def] of Object.entries(loaded.doc.variables ?? {})) {
+  const meta = (doc as Record<string, unknown>)['x-paintress'];
+  const metaItems = isRecord(meta) && isRecord(meta['presets']) ? meta['presets']['items'] : undefined;
+  for (const [key, def] of Object.entries(doc.variables ?? {})) {
     if (!isRecord(def)) continue;
-    const type = presetKindOf(key, loaded.doc);
+    const type = presetKindOf(key, doc);
     if (type === null) continue;
     const raw = def['value'];
     if (Array.isArray(raw)) continue; // 主题分派的值不进预设面板（一期不做）
-    const meta = (loaded.doc as Record<string, unknown>)['x-paintress'];
-    const metaItems = isRecord(meta) && isRecord(meta['presets']) ? meta['presets']['items'] : undefined;
     const declared = isRecord(metaItems) && isRecord(metaItems[key]) ? metaItems[key] : undefined;
     items.push({
       key,
@@ -247,7 +245,14 @@ export function readPresetFile(path: string): PresetFile | null {
     });
   }
   items.sort((a, b) => (a.type === b.type ? a.key.localeCompare(b.key) : a.type.localeCompare(b.type)));
-  return { path, doc: loaded.doc, mtimeMs: loaded.mtimeMs, items };
+  return items;
+}
+
+/** 读预设文件；不存在返回 null。结构错误直接抛出（带路径上下文） */
+export function readPresetFile(path: string): PresetFile | null {
+  if (!existsSync(path)) return null;
+  const loaded = loadDoc(path);
+  return { path, doc: loaded.doc, mtimeMs: loaded.mtimeMs, items: presetItemsOf(loaded.doc) };
 }
 
 /** 项目预设（从任意设计稿/目录出发）；没有项目或没有文件都返回空列表 */
@@ -348,7 +353,9 @@ export function normalizePresetValue(type: PresetType, value: string): string | 
   }
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) {
-    const what = type === 'spacing' ? '间距' : type === 'fontSize' ? '字号' : '倒角';
+    let what = '倒角';
+    if (type === 'spacing') what = '间距';
+    else if (type === 'fontSize') what = '字号';
     throw new Error(`${what}预设只接受非负数，收到：${value}`);
   }
   return n;
@@ -382,14 +389,15 @@ function writePresets(
   mtimeMs: number | undefined,
   items: Record<string, Record<string, unknown>>,
   groups: Record<string, PresetGroup>,
-): void {
+): PenDocument {
   const meta = (doc as Record<string, unknown>)['x-paintress'];
   const metaObj = isRecord(meta) ? meta : {};
   const next = {
     ...doc,
     ['x-paintress']: { ...metaObj, spec: '1', presets: { version: 1, items, groups } },
   } as PenDocument;
-  saveDoc(path, next, { flavor: 'ptr', ...(mtimeMs !== undefined ? { expectedMtimeMs: mtimeMs } : {}) });
+  saveDoc(path, next, { flavor: 'ptr', ...(mtimeMs === undefined ? {} : { expectedMtimeMs: mtimeMs }) });
+  return next;
 }
 
 function emptyDoc(): PenDocument {
@@ -435,49 +443,124 @@ export interface SetPresetInput {
   name?: string;
 }
 
+/** 一次 preset 写操作的结果：`changed` 是这次真正动过的，`items`/`groups` 是全量镜像 */
+export interface PresetWriteResult {
+  path: string;
+  changed: PresetItem[];
+  items: PresetItem[];
+  groups: Record<string, PresetGroup>;
+}
+
+/** key 校验（批量时错误要能指到第几条，`where` 就是 `tokens[2].` 这种前缀） */
+function presetKeyOf(raw: string, where: string): string {
+  const key = raw.trim();
+  if (key === '') throw new Error(`${where}预设 key 不能为空`);
+  if (!/^[A-Za-z0-9._-]+$/.test(key)) throw new Error(`${where}预设 key 只允许字母数字与 . _ -，收到：${key}`);
+  return key;
+}
+
+/** 写操作用的预设文件路径：没有就只在项目根初始化（裸设计稿不许就地建） */
+function presetPathForWrite(from: string): string {
+  const existing = presetPathFor(from);
+  if (existing !== null) return existing;
+  const root = findProjectRootStrict(from);
+  ensureProjectScaffold(root);
+  return join(root, PRESET_FILE);
+}
+
+export interface SetPresetsOptions {
+  /** MCP 的 tokens 数组即使只有一条，也按 tokens[0] 定位错误；库内单条包装保留旧文案 */
+  indexedErrors?: boolean;
+}
+
+/**
+ * 批量写预设：只读一次、只落盘一次。全部条目先校验归一，任一条不合法就整体不写，
+ * 回执的全量列表从刚写入的内存文档生成，不为回执再读一次文件。
+ */
+export function setPresets(from: string, inputs: readonly SetPresetInput[], opts: SetPresetsOptions = {}): PresetWriteResult {
+  if (inputs.length === 0) throw new Error('至少要给一条 token');
+  const indexed = opts.indexedErrors ?? inputs.length > 1;
+  const prepared = inputs.map((input, i) => {
+    const at = indexed ? `tokens[${i}].` : '';
+    const key = presetKeyOf(input.key, at);
+    if (!isPresetType(input.type)) {
+      throw new Error(`${at}type 必须是 color / radius / spacing / fontSize / font，收到：${String(input.type)}`);
+    }
+    let value: string | number;
+    try {
+      value = normalizePresetValue(input.type, input.value);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(indexed ? `${at}value：${message}` : message);
+    }
+    const name = input.name === undefined || input.name === '' ? undefined : input.name;
+    return { key, type: input.type, value, ...(name === undefined ? {} : { name }) };
+  });
+
+  const path = presetPathForWrite(from);
+  // 闭包里每次都重读：重试时改的是最新那份，不会把别人刚写的覆盖掉
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    const doc: PenDocument = file?.doc ?? emptyDoc();
+    const variables: Record<string, unknown> = { ...(doc.variables ?? {}) };
+    const { items, groups } = presetsMeta(doc);
+    const metaItems = { ...items };
+    for (const t of prepared) {
+      variables[t.key] = { type: varTypeOf(t.type), value: t.value };
+      metaItems[t.key] = { type: t.type, ...(t.name === undefined ? {} : { name: t.name }) };
+    }
+    const next = { ...doc, variables } as PenDocument;
+    const written = writePresets(path, next, file?.mtimeMs, metaItems, groups);
+    const allItems = presetItemsOf(written);
+    const byKey = new Map(allItems.map((item) => [item.key, item]));
+    return {
+      path,
+      changed: prepared.map(
+        (t) => byKey.get(t.key) ?? { key: t.key, type: t.type, name: t.name ?? t.key, value: String(t.value) },
+      ),
+      items: allItems,
+      groups,
+    };
+  });
+}
+
 /** 写一条预设（新建或改值）；返回最新列表。from 可以是设计稿、预设文件或目录 */
 export function setPreset(from: string, input: SetPresetInput): PresetItem[] {
-  const key = input.key.trim();
-  if (key === '') throw new Error('预设 key 不能为空');
-  if (!/^[A-Za-z0-9._-]+$/.test(key)) throw new Error(`预设 key 只允许字母数字与 . _ -，收到：${key}`);
+  return setPresets(from, [input]).items;
+}
 
-  let path = presetPathFor(from);
-  if (path === null) {
-    // 只在**项目根**初始化；裸设计稿不许就地建（否则会出现 design/__preset.ptr 这类脏数据）
-    const root = findProjectRootStrict(from);
-    ensureProjectScaffold(root);
-    path = join(root, PRESET_FILE);
+/** 批量删预设（不存在的 key 不算改动） */
+export function removePresets(from: string, keys: readonly string[]): PresetWriteResult {
+  const path = presetPathFor(from);
+  const wanted = [...new Set(keys.map((key) => key.trim()).filter((key) => key !== ''))];
+  if (path === null || wanted.length === 0) {
+    return { path: path ?? '', changed: [], items: listPresets(from).items, groups: listPresetGroups(from).groups };
   }
-
-  const file = readPresetFile(path);
-  const doc: PenDocument = file?.doc ?? emptyDoc();
-  const value = normalizePresetValue(input.type, input.value);
-
-  const variables: Record<string, unknown> = { ...(doc.variables ?? {}) };
-  variables[key] = { type: varTypeOf(input.type), value };
-  const { items, groups } = presetsMeta(doc);
-  const metaItems = { ...items };
-  metaItems[key] = { type: input.type, ...(input.name !== undefined && input.name !== '' ? { name: input.name } : {}) };
-
-  const next = { ...doc, variables } as PenDocument;
-  writePresets(path, next, file?.mtimeMs, metaItems, groups);
-  return readPresetFile(path)?.items ?? [];
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    if (file === null) return { path, changed: [], items: [], groups: {} };
+    const variables = { ...(file.doc.variables ?? {}) };
+    const { items, groups } = presetsMeta(file.doc);
+    const metaItems = { ...items };
+    const changed: PresetItem[] = [];
+    for (const key of wanted) {
+      const hit = file.items.find((item) => item.key === key);
+      if (hit === undefined) continue;
+      changed.push(hit);
+      delete variables[key];
+      delete metaItems[key];
+    }
+    if (changed.length === 0) return { path, changed, items: file.items, groups };
+    const next = { ...file.doc, variables } as PenDocument;
+    const written = writePresets(path, next, file.mtimeMs, metaItems, groups);
+    const allItems = presetItemsOf(written);
+    return { path, changed, items: allItems, groups };
+  });
 }
 
 /** 删一条预设；返回最新列表（不存在时什么都不做） */
 export function removePreset(from: string, key: string): PresetItem[] {
-  const path = presetPathFor(from);
-  if (path === null) return [];
-  const file = readPresetFile(path);
-  if (file === null) return [];
-  const variables = { ...(file.doc.variables ?? {}) };
-  if (!(key in variables)) return file.items;
-  delete variables[key];
-  const { items, groups } = presetsMeta(file.doc);
-  const metaItems = { ...items };
-  delete metaItems[key];
-  writePresets(path, { ...file.doc, variables } as PenDocument, file.mtimeMs, metaItems, groups);
-  return readPresetFile(path)?.items ?? [];
+  return removePresets(from, [key]).items;
 }
 
 export interface PresetGroupsResult {
@@ -514,32 +597,31 @@ export function setPresetGroup(from: string, input: SetPresetGroupInput): Preset
   }
   if (Object.keys(props).length === 0) throw new Error('预设组至少要有一个属性');
 
-  let path = presetPathFor(from);
-  if (path === null) {
-    const root = findProjectRootStrict(from);
-    ensureProjectScaffold(root);
-    path = join(root, PRESET_FILE);
-  }
-  const file = readPresetFile(path);
-  const doc: PenDocument = file?.doc ?? emptyDoc();
-  const { items, groups } = presetsMeta(doc);
-  const nextGroups: Record<string, PresetGroup> = { ...groups, [name]: { target, props } };
-  writePresets(path, doc, file?.mtimeMs, items, nextGroups);
-  return { path, groups: presetGroupsOf(readPresetFile(path)?.doc ?? null) };
+  const path = presetPathForWrite(from);
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    const doc: PenDocument = file?.doc ?? emptyDoc();
+    const { items, groups } = presetsMeta(doc);
+    const nextGroups: Record<string, PresetGroup> = { ...groups, [name]: { target, props } };
+    writePresets(path, doc, file?.mtimeMs, items, nextGroups);
+    return { path, groups: nextGroups };
+  });
 }
 
 /** 删一个预设组（不存在时什么都不做） */
 export function removePresetGroup(from: string, name: string): PresetGroupsResult {
   const path = presetPathFor(from);
   if (path === null) return { path: null, groups: {} };
-  const file = readPresetFile(path);
-  if (file === null) return { path, groups: {} };
-  const { items, groups } = presetsMeta(file.doc);
-  if (!(name in groups)) return { path, groups };
-  const nextGroups = { ...groups };
-  delete nextGroups[name];
-  writePresets(path, file.doc, file.mtimeMs, items, nextGroups);
-  return { path, groups: presetGroupsOf(readPresetFile(path)?.doc ?? null) };
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    if (file === null) return { path, groups: {} };
+    const { items, groups } = presetsMeta(file.doc);
+    if (!(name in groups)) return { path, groups };
+    const nextGroups = { ...groups };
+    delete nextGroups[name];
+    writePresets(path, file.doc, file.mtimeMs, items, nextGroups);
+    return { path, groups: nextGroups };
+  });
 }
 
 /** 全树按 id 找节点（组件库、复制插入、画廊都用这一处） */
@@ -637,7 +719,7 @@ function writeFontRegistry(path: string, doc: PenDocument, mtimeMs: number | und
   const metaObj = isRecord(meta) ? meta : {};
   saveDoc(path, { ...doc, ['x-paintress']: { ...metaObj, spec: '1', fonts: registry } } as PenDocument, {
     flavor: 'ptr',
-    ...(mtimeMs !== undefined ? { expectedMtimeMs: mtimeMs } : {}),
+    ...(mtimeMs === undefined ? {} : { expectedMtimeMs: mtimeMs }),
   });
 }
 
@@ -672,43 +754,51 @@ export function setFontEntry(from: string, input: FontEntryInput): FontRegistry 
   if ((kind === 'system' || kind === 'bundle') && (preview === undefined || preview === '')) {
     throw new Error(`${kind} 来源必须给 preview（设计期替代字体）`);
   }
-  const { path, file } = presetFileForWrite(from);
-  const registry = fontRegistryOf(file?.doc ?? null);
+  const path = presetPathForWrite(from);
   const entry: FontEntry = {
-    source: { kind, ...(target !== undefined && target !== '' ? { target } : {}) },
-    ...(preview !== undefined && preview !== '' ? { preview } : {}),
-    ...(input.metrics !== undefined ? { metrics: input.metrics } : {}),
-    ...(input.note !== undefined && input.note !== '' ? { note: input.note } : {}),
+    source: { kind, ...(target === undefined || target === '' ? {} : { target }) },
+    ...(preview === undefined || preview === '' ? {} : { preview }),
+    ...(input.metrics === undefined ? {} : { metrics: input.metrics }),
+    ...(input.note === undefined || input.note === '' ? {} : { note: input.note }),
   };
-  const next: FontRegistry = { ...registry, families: { ...registry.families, [family]: entry } };
-  writeFontRegistry(path, file?.doc ?? emptyDoc(), file?.mtimeMs, next);
-  return next;
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    const registry = fontRegistryOf(file?.doc ?? null);
+    const next: FontRegistry = { ...registry, families: { ...registry.families, [family]: entry } };
+    writeFontRegistry(path, file?.doc ?? emptyDoc(), file?.mtimeMs, next);
+    return next;
+  });
 }
 
 /** 删一条字体登记（不动设计稿；引用它的节点会在 validate 出 warning） */
 export function removeFontEntry(from: string, family: string): FontRegistry {
   const path = presetPathFor(from);
   if (path === null) return { families: {} };
-  const file = readPresetFile(path);
-  if (file === null) return { families: {} };
-  const registry = fontRegistryOf(file.doc);
-  if (registry.families[family] === undefined) return registry;
-  const families = { ...registry.families };
-  delete families[family];
-  const next: FontRegistry = { ...registry, families };
-  writeFontRegistry(path, file.doc, file.mtimeMs, next);
-  return next;
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    if (file === null) return { families: {} };
+    const registry = fontRegistryOf(file.doc);
+    if (registry.families[family] === undefined) return registry;
+    const families = { ...registry.families };
+    delete families[family];
+    const next: FontRegistry = { ...registry, families };
+    writeFontRegistry(path, file.doc, file.mtimeMs, next);
+    return next;
+  });
 }
 
 /** 设项目默认字体（font token key 或 family） */
 export function setDefaultFont(from: string, value: string): FontRegistry {
   const v = value.trim();
   if (v === '') throw new Error('默认字体不能为空');
-  const { path, file } = presetFileForWrite(from);
-  const registry = fontRegistryOf(file?.doc ?? null);
-  const next: FontRegistry = { ...registry, default: v };
-  writeFontRegistry(path, file?.doc ?? emptyDoc(), file?.mtimeMs, next);
-  return next;
+  const path = presetPathForWrite(from);
+  return retryOnFileChange(() => {
+    const file = readPresetFile(path);
+    const registry = fontRegistryOf(file?.doc ?? null);
+    const next: FontRegistry = { ...registry, default: v };
+    writeFontRegistry(path, file?.doc ?? emptyDoc(), file?.mtimeMs, next);
+    return next;
+  });
 }
 
 // ---------------------------------------------------------------- 预设种子
@@ -777,6 +867,11 @@ const SEED_DEFAULT_FONT = 'font-sans';
  */
 export function seedDesignSystem(from: string, opts: { apply?: boolean } = {}): SeedPlan {
   const apply = opts.apply === true;
+  // apply 也必须整段重读重算：另一个进程刚补过 token 时，created/skipped 不能沿用旧计划
+  return apply ? retryOnFileChange(() => seedDesignSystemOnce(from, true)) : seedDesignSystemOnce(from, false);
+}
+
+function seedDesignSystemOnce(from: string, apply: boolean): SeedPlan {
   const found = presetPathFor(from);
   const path = found ?? (apply ? presetFileForWrite(from).path : null);
   const file = path === null ? null : readPresetFile(path);
@@ -833,7 +928,7 @@ export function seedDesignSystem(from: string, opts: { apply?: boolean } = {}): 
         fonts: nextRegistry,
       },
     } as PenDocument,
-    { flavor: 'ptr', ...(file?.mtimeMs !== undefined ? { expectedMtimeMs: file.mtimeMs } : {}) },
+    { flavor: 'ptr', ...(file?.mtimeMs === undefined ? {} : { expectedMtimeMs: file.mtimeMs }) },
   );
   return { applied: true, created, skipped };
 }

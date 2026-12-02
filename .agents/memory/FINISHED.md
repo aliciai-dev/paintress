@@ -277,3 +277,14 @@
 - 质量基线：双端 `tsc` 0 错误、**35 文件 482 用例全绿**、`pnpm build` 通过。
 - 真实稿复核（browse.ptr，27 块板）：`ViewerCanvas` 的第二行 = `Shell / Browse / View › Workspace / View › Panel / Viewer 中列 › ViewerCanvas`；点定位画板后 active = `Shell / Browse / View`，画板条 `scrollLeft` 4566 → 199。
 - 证据：`specs/marks-path-find-board.md`；`.agents/implementations/2026-11-30_2001_marks-path-and-find-board.md`。
+
+### 使用面收口：preset 批量、写冲突重试、CLI 帮助、提示词推拉分离（2026-12-02）
+
+- 起因：另一个会话的 agent 交了四条反馈（`specs/其他会话里使用paintress发现了一些问题-这些问题会导致agent在使用时.md`）。四条都核过一遍：① 的报错文案（`RETRYABLE — File modified since read`）出自 pi-lens 的读守卫、不属于 paintress，但「一次一个 key + 每次回吐全量 + 每次全项目 blast 扫描」属实；② 单进程内 preset 写路径同步、不会互撞，跨进程才会撞 `expectedMtimeMs`，且没有重试；③④ 属实。
+- 写路径：`setPresets` / `removePresets` 一次读一次写（批量原子，坏一条整体不落盘），`preset set` 收 `tokens` 数组；preset/font 写动作回执统一成 `{ok,path,changed,count}`，全量要 `verbose`；`retryOnFileChange` 覆盖 `write()` 与 preset/font 写入（3 次 + 抖动，耗尽后文案给出下一步，只重试 `FileChangedError`）。
+- 帮助：新增 `src/usage.ts` 命令树（唯一事实来源），`paintress help [cmd]`、`<cmd> --help`、`<action> --help` 都从它渲染；未知标志改为抛 `UnknownFlagError` 并打印**该命令**的用法（退出 2）。`cli.ts` 顶部那段永不打印的手册注释删掉。
+- 提示面：常驻上下文 25.8KB → 约 9.7KB（instructions 5085→1370B、工具描述 5679→约 2.2KB、字段描述 3401→约 1.4KB、SKILL.md 11679→5892B），四个面各自有字节上限并由 `test/docs.spec.ts` 守住；细节改走 `paintress help` / README / 错误文案（拉取式）。
+- 复审修正：`preset remove` 缺 key 不再静默成功、任意多个 key 不再从第四个截断；单元素 `tokens` 错误也有下标定位；空 `keys` 明确拒绝；token/group 回执改为复用写入时的内存文档，不再写后重读；`seed --apply` 也纳入整段冲突重试；补回「两个设计系统文件不要自行创建」的提示。
+- 质量基线：`pnpm check` 0 错误、复审后 `pnpm test` **35 文件 500 passed + 1 skipped（501 total）**、`pnpm build` 通过。真机核对：9 个 token 一次 CLI 调用写完（响应 858B，旧路径约 27KB/9 次调用），单条 set 响应 182B；4 个 key 批量删除全部进入回执，缺 key 退出码 1。
+- 已知噪音：真实浏览器用例在全量跑时会偶发 5s 超时（`ui-interaction` 笔记抽屉），单独跑与相邻两轮全量均通过，与本轮改动无关。
+- 证据：`.agents/implementations/2026-12-02_1554_usage-surface-closeout.md`、`.agents/implementations/2026-12-02_1649_usage-surface-review-fixes.md`。
