@@ -288,3 +288,12 @@
 - 质量基线：`pnpm check` 0 错误、复审后 `pnpm test` **35 文件 500 passed + 1 skipped（501 total）**、`pnpm build` 通过。真机核对：9 个 token 一次 CLI 调用写完（响应 858B，旧路径约 27KB/9 次调用），单条 set 响应 182B；4 个 key 批量删除全部进入回执，缺 key 退出码 1。
 - 已知噪音：真实浏览器用例在全量跑时会偶发 5s 超时（`ui-interaction` 笔记抽屉），单独跑与相邻两轮全量均通过，与本轮改动无关。
 - 证据：`.agents/implementations/2026-12-02_1554_usage-surface-closeout.md`、`.agents/implementations/2026-12-02_1649_usage-surface-review-fixes.md`。
+
+### 色环：环形 / 弧形的非纯色填充改走 mask（2026-12-02）
+
+- 起因：崔总贴了一张稿子 —— 想画色轮，agent 交的是一圈彩色圆点。核过一层：格式没错（`ellipse.innerRadius` 与 `gradientType: "angular"` 都在 pen_profile 里），是渲染器把「环 + 渐变」这一格堵死了：环的几何走 SVG path，而 SVG 那条路只吃纯色，于是降级成实心盘，agent 只好用圆点凑。
+- 改：`planSvgShape` 在「几何需要 SVG 且填充非纯色」时改出 mask 计划 —— 颜色仍交给 `fillsToCss` 画在 div 背景上（渐变/图像/网格都能用），洞与缺口交给 CSS mask（`innerRadius` 折成径向 mask 百分比；部分弧再叠一层 conic mask 用 `mask-composite: intersect` 取交集，附 `-webkit-mask-composite: source-in` 兜老引擎）。纯色环/弧照旧走 SVG path，像素不变。
+- 描边：mask 路线不动 CSS border（空心环只有外沿会被描），改为叠一层只描边的 SVG path；同时把「逐边描边宽度会被静默丢掉」改成显式警告（`warnStrokeGaps`），不再比画错更难查。
+- 提示面：`SKILL.md` 增「Shapes that are easy to get wrong」（环/弧是一个节点、色环的写法、仍会降级的 `path` 与圆角多边形、`render`/`screenshot` 的 warning 要看），在 7000B 预算内；`FUTURE.md` 记下 `path` 节点渐变填充这个同族缺口。
+- 质量基线：`pnpm check` 0 错误、`pnpm test` **35 文件 508 用例全绿**、`pnpm build` 通过；新增 5 条 `test/geometry.spec.ts` 用例（整圆环 mask 百分比、弧的 mask 角度换算、渐变环不再降级、弧+渐变两层 mask、渐变环描边叠加、逐边描边警告）。
+- 证据：`.agents/implementations/2026-12-02_2108_ring-gradient-mask.md`。

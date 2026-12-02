@@ -3,7 +3,7 @@ import {
   fillsToCss, strokeToCss, effectsToCss, textToCss, commonToCss, cornerRadiusToCss,
   type CSSDecl,
 } from './style.js';
-import { ellipsePath, needsEllipseSvg, polygonPath, simpleStroke, solidFillColor, type StrokeSpec } from './geometry.js';
+import { ellipseMaskImage, ellipsePath, needsEllipseSvg, polygonPath, simpleStroke, solidFillColor, type StrokeSpec } from './geometry.js';
 import { getLucideIcon, resolveIconName } from './icons.js';
 import type { PenNode } from '../schema/index.js';
 
@@ -211,8 +211,22 @@ interface SvgShape {
   evenodd: boolean;
 }
 
+/**
+ * 环形 / 弧形 + 非纯色填充：颜色由 div 背景（渐变 / 图像 / 网格）画，洞与缺口由 CSS mask 挖。
+ * SVG 路径只吃纯色，走 SVG 就等于把色环退化成实心盘，所以非纯色时改走这条路。
+ */
+interface MaskedShape {
+  width: number;
+  height: number;
+  maskImage: string;
+  /** 多层 mask（洞 + 缺口）需要取交集 */
+  maskComposite: boolean;
+  stroke: StrokeSpec | null;
+  strokePath: string | null;
+}
+
 /** `null` = 走原有渲染；`reason` = 想画但画不了，交给调用方降级并解释一句 */
-type ShapePlan = { shape: SvgShape } | { reason: string } | null;
+type ShapePlan = { shape: SvgShape } | { masked: MaskedShape } | { reason: string } | null;
 
 function planSvgShape(
   node: AnyNode,
@@ -231,17 +245,33 @@ function planSvgShape(
     if (w === undefined || h === undefined) return { reason: '弧形/圆环需要显式宽高，暂按整圆渲染' };
     const rawFill = node['fill'];
     const fill = rawFill === undefined ? null : solidFillColor(rawFill, vars);
-    if (rawFill !== undefined && fill === null) return { reason: '弧形/圆环只支持纯色填充，暂按整圆/实心渲染' };
     const stroke = simpleStroke(node, vars);
-    return {
-      shape: {
-        path: ellipsePath({
+    const geometry = {
+      width: w,
+      height: h,
+      ...(start !== undefined ? { startAngle: start } : {}),
+      ...(sweep !== undefined ? { sweepAngle: sweep } : {}),
+      ...(inner !== undefined ? { innerRadius: inner } : {}),
+    };
+    if (rawFill !== undefined && fill === null) {
+      // 渐变 / 图像 / 网格：fillsToCss 会把它画到 div 背景上，这里只算 mask 与描边
+      const mask = ellipseMaskImage(geometry);
+      const path = ellipsePath(geometry);
+      return {
+        masked: {
           width: w,
           height: h,
-          ...(start !== undefined ? { startAngle: start } : {}),
-          ...(sweep !== undefined ? { sweepAngle: sweep } : {}),
-          ...(inner !== undefined ? { innerRadius: inner } : {}),
-        }),
+          maskImage: mask.image,
+          maskComposite: mask.composite,
+          // 空心弧的描边落在内外两条边界上，CSS border 只能描外沿 → 叠加一条 SVG 路径
+          stroke: path === '' ? null : stroke,
+          strokePath: path,
+        },
+      };
+    }
+    return {
+      shape: {
+        path: ellipsePath(geometry),
         width: w,
         height: h,
         fill,
@@ -272,6 +302,61 @@ function planSvgShape(
     };
   }
   return null;
+}
+
+function maskDecls(masked: MaskedShape): CSSDecl[] {
+  const decls: CSSDecl[] = [
+    ['-webkit-mask-image', masked.maskImage],
+    ['mask-image', masked.maskImage],
+  ];
+  if (masked.maskComposite) {
+    // 标准语法 Chrome 120+；`-webkit-mask-composite: source-in` 管更老的引擎
+    decls.push(['-webkit-mask-composite', 'source-in'], ['mask-composite', 'intersect']);
+  }
+  return decls;
+}
+
+/** 只画描边的叠加层：放在渐变背景之上，几何与 SVG 路径那条路完全一致 */
+function strokeOverlayHtml(masked: MaskedShape): string {
+  const stroke = masked.stroke;
+  if (stroke === null) return '';
+  return (
+    `<svg viewBox="0 0 ${numStr(masked.width)} ${numStr(masked.height)}" width="100%" height="100%" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none">` +
+    `<path d="${escapeAttr(masked.strokePath ?? '')}" fill="none" stroke="${escapeAttr(stroke.color)}" stroke-width="${numStr(stroke.width)}"/></svg>`
+  );
+}
+
+/**
+ * SVG 几何路径的描边只支持「单一纯色 + 均匀宽度 + 居中」。
+ * 其余语义（逐边宽度、内外侧对齐、多要/渐变描边）必须说出来：静默丢描边比画错更难查。
+ */
+function warnStrokeGaps(node: AnyNode, drawn: StrokeSpec | null, warnings: Warnings, label: string): void {
+  if (node['stroke'] === undefined) return;
+  if (drawn === null) {
+    warnings.push(`${label}: 环形/多边形描边只支持单一纯色且四边等宽，本节点按无描边渲染`);
+    return;
+  }
+  const alignment = node['strokeAlignment'];
+  if (alignment === 'inner' || alignment === 'outer') {
+    // SVG 原生描边居中；不明确说明就会把 inner/outer 的位置悄悄画错
+    warnings.push(`${label}: strokeAlignment=${alignment} 在 SVG 形状上暂按 center 渲染`);
+  }
+}
+
+/** 非纯色环 / 弧：mask 声明 + 可能的描边叠加层 + 相关警告 */
+function maskedEllipsePart(
+  masked: MaskedShape,
+  node: AnyNode,
+  vars: VarResolver,
+  warnings: Warnings,
+  label: string,
+): { decls: CSSDecl[]; inner: string } {
+  const decls: CSSDecl[] = [...maskDecls(masked), ['border-radius', '50%']];
+  warnStrokeGaps(node, masked.stroke, warnings, label);
+  if (vars.resolveNum(node['sweepAngle'] as number | string) === 0) {
+    warnings.push(`${label}: sweepAngle=0，空弧不绘制`);
+  }
+  return { decls, inner: strokeOverlayHtml(masked) };
 }
 
 function svgShapeHtml(shape: SvgShape): string {
@@ -333,10 +418,12 @@ function renderNode(
   // 弧形/圆环/圆角多边形：几何与颜色都进 SVG，外层不再画背景和边框
   const plan = planSvgShape(node, type, scoped);
   const svgShape = plan !== null && 'shape' in plan ? plan.shape : null;
+  const maskedShape = plan !== null && 'masked' in plan ? plan.masked : null;
 
   // 文本节点：fill 即字色（textToCss 内处理），不再走 fillsToCss
   if (type !== 'text' && svgShape === null) css.push(...fillsToCss(node['fill'], scoped, warnings, label));
-  if (svgShape === null) css.push(...strokeToCss(node, scoped, warnings, label));
+  // mask 路线自己叠 SVG 描边（空心弧的内外沿 CSS border 画不出来）
+  if (svgShape === null && maskedShape === null) css.push(...strokeToCss(node, scoped, warnings, label));
   css.push(...effectsToCss(node['effect'], scoped, warnings, label));
 
   let inner = '';
@@ -383,11 +470,13 @@ function renderNode(
         if (scoped.resolveNum(node['sweepAngle'] as number | string) === 0) {
           warnings.push(`${label}: sweepAngle=0，空弧不绘制`);
         }
-        const alignment = node['strokeAlignment'];
-        if (svgShape.stroke !== null && (alignment === 'inner' || alignment === 'outer')) {
-          // SVG 原生描边居中；不明确说明就会把 inner/outer 的位置悄悄画错
-          warnings.push(`${label}: strokeAlignment=${alignment} 在 SVG 形状上暂按 center 渲染`);
-        }
+        warnStrokeGaps(node, svgShape.stroke, warnings, label);
+        break;
+      }
+      if (maskedShape !== null) {
+        const part = maskedEllipsePart(maskedShape, node, scoped, warnings, label);
+        css.push(...part.decls);
+        inner = part.inner;
         break;
       }
       if (plan !== null && 'reason' in plan) warnings.push(`${label}: ${plan.reason}`);
@@ -397,10 +486,7 @@ function renderNode(
     case 'polygon': {
       if (svgShape !== null) {
         inner = svgShapeHtml(svgShape);
-        const alignment = node['strokeAlignment'];
-        if (svgShape.stroke !== null && (alignment === 'inner' || alignment === 'outer')) {
-          warnings.push(`${label}: strokeAlignment=${alignment} 在 SVG 形状上暂按 center 渲染`);
-        }
+        warnStrokeGaps(node, svgShape.stroke, warnings, label);
         break;
       }
       const count = scoped.resolveNum(node['polygonCount'] as number | string);

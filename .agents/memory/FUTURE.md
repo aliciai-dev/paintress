@@ -48,6 +48,7 @@
 | 条目 | 是什么 | 为什么等 | 触发条件 |
 | --- | --- | --- | --- |
 | SVG 形状的描边对齐与线帽 | 弧形 / 圆环 / 圆角多边形目前只用 SVG 原生居中描边，`inner`/`outer` 只给警告，`strokeLinecap`/`strokeLinejoin` 未映射（`src/render/html.ts#svgShapeHtml`） | 要正确表达内外侧描边得用 clip/mask 双层路径，属于渲染器结构性改动 | 真实稿里出现非默认对齐/线帽的弧形或圆角多边形 |
+| `path` 节点的渐变 / 图像填充 | `path` 只把纯色画进 SVG，其余填充在 SVG 底下看得见而形状本身是黑的（`src/render/html.ts#renderNode` 的 `case 'path'`） | 形状与填充分在两层：要让渐变进形状得用 `clipPath` + `foreignObject` 或 `mask`，属结构性改动；环形/弧形的同类问题已按 mask 路线修掉（2026-12-02） | 真实稿用 `path` 画图标底板或曲线装饰，且填充不是纯色 |
 | 逐边描边宽度 + outer/center | 四边不同线宽且 `strokeAlignment` 非 inner（`src/render/style.ts#strokeToCss`） | CSS outline 不支持逐边；现在退回 border + 警告 | 真实稿出现该组合 |
 | 网格渐变精度 | 多层径向渐变只是近似，不是严格双线性 mesh；`points` 控制点仍按均匀网格处理（`src/render/style.ts#meshLayers`） | 精确 mesh 需要独立渲染后端；当前近似在大色块上够用 | 设计稿依赖网格控制点，或渐变色带明显穿帮 |
 

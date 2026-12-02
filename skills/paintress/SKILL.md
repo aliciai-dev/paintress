@@ -53,6 +53,14 @@ That is the whole step: idempotent, returns at once, opens the window itself. Th
 5. **Text needs a font.** `paintress_font list`; a text node without `fontFamily` is a gap that every read reports — close it, do not ship the fallback.
 6. **After a batch, validate.** `paintress_validate` before the user opens the file; then `paintress_screenshot` and look at it yourself.
 
+## Shapes that are easy to get wrong
+
+- **Ring / arc / pie are one `ellipse`, not a pile of dots.** `innerRadius` 0 solid → 1 zero thickness, `startAngle` 0° at 3 o'clock counter-clockwise, `sweepAngle` ±360. Donut = `innerRadius: 0.8`, gauge = `sweepAngle: 270`.
+- **A colour wheel = `innerRadius` + `gradientType: "angular"`** (conic: `rotation: 0` starts at 3 o'clock, sweeps clockwise). Ring, arc and gradient combine.
+- **Still degrades:** `path` paints one solid colour (a gradient there leaves a black shape on the page background); a rounded `polygon` drops its corners under a gradient.
+- **Ring / polygon stroke** renders only centre-aligned, single colour, uniform width — anything else draws no stroke.
+- **`render` / `screenshot` warnings list every degradation**; `validate` is structural and misses them.
+
 ## Working rules
 
 1. **One writer per file.** Never write the same document in parallel (parallel tool calls, a script while you edit, a second session). Conflicts are retried up to 3 times, then reported — on that error, wait a moment and retry once. Prefer one `paintress_batch` over many writes.

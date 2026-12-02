@@ -113,6 +113,29 @@ export function ellipsePath(input: EllipseGeometryInput): string {
   ].join(' ');
 }
 
+/**
+ * 环形 / 弧形的「洞与缺口」用 CSS mask 表达：颜色交给 div 的渐变背景，
+ * 几何交给 mask —— 圆环 + 锥形渐变（色环）以前退化成实心盘，就是因为 SVG 路径只吃纯色。
+ * 整圆环只需一层径向 mask；部分弧再叠一层 conic mask 取交集。
+ * `50% 50%` 的射线长度正好是半径，所以 innerRadius=0.7 的洞直接记作 70%。
+ */
+export function ellipseMaskImage(input: EllipseGeometryInput): { image: string; composite: boolean } {
+  const sweep = Math.max(-360, Math.min(360, input.sweepAngle ?? 360));
+  const inner = Math.max(0, Math.min(1, input.innerRadius ?? 0));
+  const start = input.startAngle ?? 0;
+  const pct = (v: number): string => `${(v * 100).toFixed(2)}%`;
+  const hole = `radial-gradient(50% 50% at 50% 50%, transparent ${pct(inner)}, #000 ${pct(inner)})`;
+  if (Math.abs(sweep) >= 360) return { image: hole, composite: false };
+  // pen 角度 0° 正右、逆时针为正；CSS conic 0deg 正上方、顺时针为正 → css = 90 - pen。
+  // 逆时针 sweep 等价于「从终点起顺时针扫 |sweep|」。sweep=0 时交集为空，什么都不画。
+  const span = Math.abs(sweep) / 360;
+  const from = sweep > 0 ? 90 - (start + sweep) : 90 - start;
+  const wedge =
+    `conic-gradient(from ${fmt(((from % 360) + 360) % 360)}deg at 50% 50%, ` +
+    `#000 0 ${pct(span)}, transparent ${pct(span)})`;
+  return { image: `${hole}, ${wedge}`, composite: true };
+}
+
 export interface PolygonGeometryInput {
   width: number;
   height: number;
