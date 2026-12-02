@@ -93,20 +93,25 @@ export type GetResult = {
   truncated: boolean;
 };
 
-/** 取单节点子树；depth=0 只取本节点，children 以 [...] 标记省略。`id='root'` 取文档根（depth 1 = 每块画板一层） */
+/**
+ * 取单节点子树；depth=0 只取本节点，children 以 [...] 标记省略。
+ * `id='root'` 取文档根（depth 1 = 每块画板一层）；若真实节点占用了 root，真实节点优先，保留旧读取行为。
+ */
 export function get(doc: PenDocument, id: string, depth = Infinity): GetResult | null {
+  const ref = buildIndex(doc).get(id);
+  // root 只是缺省伪 id，不能遮住真实节点：demo/hello.ptr 的顶层画板就叫 root。
   const root: AnyNode = { id: ROOT_ID, type: 'document', children: doc.children };
-  const source = id === ROOT_ID ? root : buildIndex(doc).get(id)?.node;
+  const source = ref?.node ?? (id === ROOT_ID ? root : undefined);
   if (!source) return null;
   let truncated = false;
   const copy = (node: AnyNode, d: number): AnyNode => {
     const out: AnyNode = { ...node };
     const kids = out['children'];
     if (Array.isArray(kids)) {
-      if (d <= 0) {
+      if (d <= 0 && kids.length > 0) {
         out['children'] = ['…'];
         truncated = true;
-      } else {
+      } else if (d > 0) {
         out['children'] = kids.map((k) => (k && typeof k === 'object' ? copy(k as AnyNode, d - 1) : k));
       }
     }

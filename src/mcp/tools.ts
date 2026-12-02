@@ -48,7 +48,7 @@ import {
 import { isGenericFamily, planFonts, splitFontStack, textFontGaps } from '../doc/fonts.js';
 import { PROP_TOKEN_KIND, type PresetType } from '../doc/presets.js';
 import { query as q, get as g, update as u, insert as i, remove as rm, move as mv, batch as bt, type BatchOp } from '../ops/index.js';
-import { expandRefs, makeVarResolver, boardBoxes, renderDocument } from '../render/index.js';
+import { expandRefs, resolveBoardBoxes, renderDocument } from '../render/index.js';
 import { screenshotPen, findBrowser } from '../shot/screenshot.js';
 import { isDaemonRunning, sendRequest } from '../web/client.js';
 import { listDesignFiles, MAX_DEPTH } from '../web/registry.js';
@@ -546,28 +546,34 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_doc_info: {
-    description: 'Document summary: boards with their resolved x/y/w/h, node counts, variables, design-system overview.',
+    description: 'Document summary: static board boxes (x/y/w/h; auto sizes can be 0), node counts, variables, design-system overview.',
     inputSchema: { path: z.string() },
     run: (a) => {
       const path = reqStr(a, 'path');
-      return read(path, (ctx) => ({
-        flavor: ctx.flavor,
-        version: ctx.doc.version,
-        fileToken: ctx.doc.fileToken,
-        variables: ctx.doc.variables ? Object.keys(ctx.doc.variables) : [],
-        projectPresets: (() => {
-          const { path: presetPath, items } = listPresets(path);
-          return { path: presetPath, count: items.length };
-        })(),
-        // 顶层节点就是画板：坐标取「解析后的包围盒」（与截图裁切同一套算法），
-        // 尺寸写成 fit_content / $var 时也不用调用方自己解。
-        boards: boardBoxes(ctx.doc.children, makeVarResolver(ctx.doc, [])),
-        topLevel: ctx.doc.children.map((c) => ({ id: (c as Record<string, unknown>)['id'], name: (c as Record<string, unknown>)['name'], type: (c as Record<string, unknown>)['type'] })),
-        nodeCount: Object.values(countByType(ctx.doc.children)).reduce((s, n) => s + n, 0),
-        byType: countByType(ctx.doc.children),
-        designSystem: designSystemFor(path, ctx.doc),
-        warnings: ctx.validation.warnings,
-      }));
+      return read(path, (ctx) => {
+        // 与 renderDocument 共用预设铺设和 ref 展开；项目变量也先合并，否则 boards 会静默退成 0。
+        const resolved = resolveBoardBoxes(applyProjectPresets(ctx.doc, path).doc);
+        return {
+          flavor: ctx.flavor,
+          version: ctx.doc.version,
+          fileToken: ctx.doc.fileToken,
+          variables: ctx.doc.variables ? Object.keys(ctx.doc.variables) : [],
+          projectPresets: (() => {
+            const { path: presetPath, items } = listPresets(path);
+            return { path: presetPath, count: items.length };
+          })(),
+          // 静态声明盒：变量、ref、预设组已解析；无回退值的自动尺寸仍为 0，需浏览器测量。
+          boards: resolved.boards,
+          topLevel: ctx.doc.children.map((c) => ({ id: (c as Record<string, unknown>)['id'], name: (c as Record<string, unknown>)['name'], type: (c as Record<string, unknown>)['type'] })),
+          nodeCount: Object.values(countByType(ctx.doc.children)).reduce((s, n) => s + n, 0),
+          byType: countByType(ctx.doc.children),
+          designSystem: designSystemFor(path, ctx.doc),
+          warnings: [
+            ...ctx.validation.warnings,
+            ...resolved.warnings.map((message) => ({ level: 'warning' as const, path: '<boards>', message })),
+          ],
+        };
+      });
     },
   },
 
@@ -594,7 +600,7 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_get: {
-    description: 'Read one node subtree (depth 0 = the node only); id "root" = the document.',
+    description: 'Read one node subtree (depth 0 = the node only); id "root" = the document unless a real node owns that id.',
     inputSchema: { path: z.string(), id: z.string(), depth: z.number().int().min(0).optional().describe('0 = this node only') },
     run: (a) =>
       read(reqStr(a, 'path'), (ctx) => {

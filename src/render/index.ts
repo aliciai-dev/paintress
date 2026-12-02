@@ -6,4 +6,4 @@ export {
 } from './style.js';
 export { getLucideIcon } from './icons.js';
 export { computeCanvas, renderTree, escapeHtml, escapeAttr, boardBoxes, type BoardBox } from './html.js';
-export { renderDocument, type RenderResult, type RenderOptions } from './entry.js';
+export { renderDocument, resolveBoardBoxes, type RenderResult, type RenderOptions } from './entry.js';

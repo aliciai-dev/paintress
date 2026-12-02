@@ -59,7 +59,7 @@ export const USAGE: readonly CommandUsage[] = [
     summary: '项目根与两个设计系统文件（按需创建）',
     usage: 'paintress project [dir]',
   },
-  { name: 'info', summary: '文档概要（画板带 x/y/w/h）', usage: 'paintress info <file>' },
+  { name: 'info', summary: '文档概要（画板带静态 x/y/w/h，自动尺寸可为 0）', usage: 'paintress info <file>' },
   {
     name: 'query',
     summary: '按类型 / 名字 / id 找节点',
@@ -68,7 +68,7 @@ export const USAGE: readonly CommandUsage[] = [
   },
   {
     name: 'get',
-    summary: '取一个节点子树（id 写 root 取全部画板）',
+    summary: '取一个节点子树（root 未占用时指文档根）',
     usage: 'paintress get <file> <id> [--depth n]',
     example: 'paintress get design/home.ptr root --depth 1   # 每块画板一层，带 x/y/宽高',
   },

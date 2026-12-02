@@ -125,12 +125,14 @@ function probeScript(families: string[]): string {
   ].join('\n');
 }
 
-/**
- * 渲染入口（决策 2/3/4/5 的兑现）：
- * 变量内联解析 → ref 展开 → 树 → HTML（每节点 data-node-id）。
- * 纯函数：不改文档；文件系统仅图标读取（见 render/icons.ts）。
- */
-export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): RenderResult {
+interface PreparedRender {
+  nodes: PenNode[];
+  vars: ReturnType<typeof makeVarResolver>;
+  warnings: Warnings;
+}
+
+/** 渲染前的唯一准备路径：项目变量由调用方合并，这里统一铺预设组并展开 ref。 */
+function prepareRender(doc: PenDocument): PreparedRender {
   const warnings: Warnings = [];
   const vars = makeVarResolver(doc, warnings);
   const groups = presetGroupsOf(doc);
@@ -139,10 +141,29 @@ export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): Rend
   const expanded = expandRefs({ ...doc, children: seeded }, warnings);
   // 展开后再套一次：覆盖组件定义与 descendants 里新出现的 preset 引用。
   const postWarnings: string[] = [];
-  const withPresets = applyPresetRefs(expanded, groups, postWarnings);
+  const nodes = applyPresetRefs(expanded, groups, postWarnings);
   for (const message of postWarnings) {
     if (!warnings.includes(message)) warnings.push(message);
   }
+  return { nodes, vars, warnings };
+}
+
+/**
+ * 画板的静态包围盒：与 renderDocument 共用准备路径，但不生成 HTML。
+ * 自动尺寸没有回退值时仍是 0；真实内容尺寸只有浏览器测量才知道。
+ */
+export function resolveBoardBoxes(doc: PenDocument): { boards: BoardBox[]; warnings: Warnings } {
+  const { nodes, vars, warnings } = prepareRender(doc);
+  return { boards: boardBoxes(nodes, vars), warnings };
+}
+
+/**
+ * 渲染入口（决策 2/3/4/5 的兑现）：
+ * 变量内联解析 → ref 展开 → 树 → HTML（每节点 data-node-id）。
+ * 纯函数：不改文档；文件系统仅图标读取（见 render/icons.ts）。
+ */
+export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): RenderResult {
+  const { nodes: withPresets, vars, warnings } = prepareRender(doc);
   const canvas = computeCanvas(withPresets, vars);
   const boards = boardBoxes(withPresets, vars);
   const title = opts.title ?? 'paintress render';

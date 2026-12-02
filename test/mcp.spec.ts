@@ -1,4 +1,4 @@
-import { readFileSync, copyFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, copyFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import { createMcpServer } from '../src/mcp/server.js';
 let client: Client;
 let cleanup: () => void;
 let tmpFile: string;
+let boardsFile: string;
 
 beforeAll(async () => {
   const server = createMcpServer();
@@ -22,6 +23,15 @@ beforeAll(async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'paintress-mcp-'));
   tmpFile = join(tmp, 'work.pen');
   copyFileSync(join(import.meta.dirname, 'fixtures/basic.pen'), tmpFile);
+  boardsFile = join(tmp, 'boards.pen');
+  writeFileSync(boardsFile, JSON.stringify({
+    version: '2.21',
+    variables: { 'board-w': { type: 'number', value: 320 } },
+    children: [
+      { type: 'frame', id: 'component', name: 'Component', reusable: true, x: 0, y: 0, width: '$board-w', height: 200, children: [] },
+      { type: 'ref', id: 'instance', name: 'Placed instance', ref: 'component', x: 400, y: 50 },
+    ],
+  }));
   cleanup = () => rmSync(tmp, { recursive: true, force: true });
 });
 afterAll(() => cleanup());
@@ -89,6 +99,14 @@ describe('读工具', () => {
   it('doc_info：boards 带解析后的坐标（与截图裁切同一套）', async () => {
     const info = (await call('paintress_doc_info', { path: tmpFile })) as Record<string, unknown>;
     expect(info['boards']).toEqual([{ id: 'rootF', name: 'App', x: 0, y: 0, w: 800, h: 600 }]);
+  });
+
+  it('doc_info：boards 先展开 ref 并解析变量，不把实例尺寸报成 0', async () => {
+    const info = (await call('paintress_doc_info', { path: boardsFile })) as Record<string, unknown>;
+    expect(info['boards']).toEqual([
+      { id: 'component', name: 'Component', x: 0, y: 0, w: 320, h: 200 },
+      { id: 'instance', name: 'Placed instance', x: 400, y: 50, w: 320, h: 200 },
+    ]);
   });
 
   it('get：id=root 一次拿全部画板', async () => {

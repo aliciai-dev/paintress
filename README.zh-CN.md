@@ -69,10 +69,10 @@ paintress help [command]                                  单条命令的用法�
 paintress new <file> [--name n] [--width n] [--height n] [--fill c]
                     [--layout vertical|horizontal|none] [--padding n] [--gap n] [--force]
                                                           新建设计稿（一个空画板）
-paintress info <file>                                     文档摘要（画板带 x/y/w/h）
+paintress info <file>                                     文档摘要（画板带静态 x/y/w/h，自动尺寸可为 0）
 paintress convert <file.pen> [out.ptr] [--force]         把 .pen 转成 .ptr（源文件不动）
 paintress query <file> [--type t] [--name n|--regex]   条件查询节点
-paintress get <file> <id> [--depth n]                  读取节点子树（id 写 root 取全部画板）
+paintress get <file> <id> [--depth n]                  读取节点子树（root 未占用时指文档根）
 paintress update <file> <id> '<patch-json>'            浅合并更新属性
 paintress insert <file> <parent> '<node-json>'         插入子节点
 paintress delete <file> <id>                           删除节点

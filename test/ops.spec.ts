@@ -68,6 +68,21 @@ describe('get', () => {
     const node = get(basic(), 'root', 0)?.node as Record<string, unknown>;
     expect(node['children']).toEqual(['…']);
   });
+
+  it('空文档 root：没有省略任何子节点，truncated 为 false', () => {
+    const doc = { ...basic(), children: [] };
+    const res = get(doc, 'root', 0);
+    expect(res?.node).toMatchObject({ id: 'root', type: 'document', children: [] });
+    expect(res?.truncated).toBe(false);
+  });
+
+  it('真实节点 id=root 优先于文档根伪 id（兼容既有文档）', () => {
+    const doc = basic();
+    (doc.children[0] as Record<string, unknown>)['id'] = 'root';
+    const res = get(doc, 'root', 0);
+    expect(res?.node).toMatchObject({ id: 'root', type: 'frame', name: 'App' });
+    expect(res?.node).not.toMatchObject({ type: 'document' });
+  });
 });
 
 describe('update', () => {
