@@ -69,10 +69,10 @@ paintress help [command]                                   usage + examples for 
 paintress new <file> [--name n] [--width n] [--height n] [--fill c]
                       [--layout vertical|horizontal|none] [--padding n] [--gap n] [--force]
                                                            create a design file (one empty board)
-paintress info <file>                                      document summary
+paintress info <file>                                      document summary (boards carry x/y/w/h)
 paintress convert <file.pen> [out.ptr] [--force]          convert .pen to .ptr (source untouched)
 paintress query <file> [--type t] [--name n|--regex]    find nodes
-paintress get <file> <id> [--depth n]                   read a node subtree
+paintress get <file> <id> [--depth n]                   read a node subtree (id root = every board)
 paintress update <file> <id> '<patch-json>'             shallow-merge attributes
 paintress insert <file> <parent> '<node-json>'          insert a child node
 paintress delete <file> <id>                            remove a node

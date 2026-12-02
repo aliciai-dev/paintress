@@ -86,6 +86,19 @@ describe('读工具', () => {
     expect(res['truncated']).toBe(true);
   });
 
+  it('doc_info：boards 带解析后的坐标（与截图裁切同一套）', async () => {
+    const info = (await call('paintress_doc_info', { path: tmpFile })) as Record<string, unknown>;
+    expect(info['boards']).toEqual([{ id: 'rootF', name: 'App', x: 0, y: 0, w: 800, h: 600 }]);
+  });
+
+  it('get：id=root 一次拿全部画板', async () => {
+    const res = (await call('paintress_get', { path: tmpFile, id: 'root', depth: 1 })) as {
+      node: { type: string; children: Record<string, unknown>[] };
+    };
+    expect(res.node.type).toBe('document');
+    expect(res.node.children.map((b) => b['id'])).toEqual(['rootF']);
+  });
+
   it('validate：结构干净，只报字体缺口（text 没写 fontFamily）', async () => {
     const v = (await call('paintress_validate', { path: tmpFile })) as Record<string, unknown>;
     expect(v['ok']).toBe(true);

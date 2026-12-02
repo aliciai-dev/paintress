@@ -84,17 +84,20 @@ export function query(doc: PenDocument, filter: QueryFilter): QueryHit[] {
   return hits;
 }
 
+/** 文档根伪 id：写路径早就认它（`insert` 的 parent），读路径也该认，否则只能逐块取顶层节点 */
+export const ROOT_ID = 'root';
+
 export type GetResult = {
   node: unknown;
   /** 子树是否因 depth 被截断 */
   truncated: boolean;
 };
 
-/** 取单节点子树；depth=0 只取本节点，children 以 [...] 标记省略 */
+/** 取单节点子树；depth=0 只取本节点，children 以 [...] 标记省略。`id='root'` 取文档根（depth 1 = 每块画板一层） */
 export function get(doc: PenDocument, id: string, depth = Infinity): GetResult | null {
-  const index = buildIndex(doc);
-  const ref = index.get(id);
-  if (!ref) return null;
+  const root: AnyNode = { id: ROOT_ID, type: 'document', children: doc.children };
+  const source = id === ROOT_ID ? root : buildIndex(doc).get(id)?.node;
+  if (!source) return null;
   let truncated = false;
   const copy = (node: AnyNode, d: number): AnyNode => {
     const out: AnyNode = { ...node };
@@ -109,7 +112,7 @@ export function get(doc: PenDocument, id: string, depth = Infinity): GetResult |
     }
     return out;
   };
-  return { node: copy(ref.node, depth), truncated };
+  return { node: copy(source, depth), truncated };
 }
 
 export interface UpdateResult {

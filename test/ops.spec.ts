@@ -51,6 +51,23 @@ describe('get', () => {
   it('不存在返回 null', () => {
     expect(get(basic(), 'nope')).toBeNull();
   });
+
+  it('id=root 取文档根：depth 1 一次拿全部画板', () => {
+    const doc = basic();
+    const res = get(doc, 'root', 1);
+    const node = res?.node as Record<string, unknown>;
+    expect(node['type']).toBe('document');
+    const boards = node['children'] as Record<string, unknown>[];
+    expect(boards.map((b) => b['id'])).toEqual(doc.children.map((b) => (b as Record<string, unknown>)['id']));
+    // 画板自己的坐标留着，子层省略
+    expect(boards[0]).toMatchObject({ x: 0, y: 0, width: 800, height: 600, children: ['…'] });
+    expect(res?.truncated).toBe(true);
+  });
+
+  it('id=root + depth 0：只给一个被截断的根', () => {
+    const node = get(basic(), 'root', 0)?.node as Record<string, unknown>;
+    expect(node['children']).toEqual(['…']);
+  });
 });
 
 describe('update', () => {

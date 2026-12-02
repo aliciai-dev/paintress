@@ -23,9 +23,9 @@ That is the whole step: idempotent, returns at once, opens the window itself. Th
 | --- | --- |
 | `paintress_viewer` | ensure the viewer is up, register the project; returns the project root and its two design-system files |
 | `paintress_new` | create a design file with one empty board; returns the `boardId` |
-| `paintress_doc_info` | document summary: boards, node counts, variables, design system |
+| `paintress_doc_info` | document summary: boards with x/y/w/h, node counts, variables, design system |
 | `paintress_query` | find nodes by type / name (exact or regex) / id / reusable |
-| `paintress_get` | one node's subtree; `depth` 0 = the node only |
+| `paintress_get` | one node's subtree; `depth` 0 = the node only; `id: "root"` = every board in one call |
 | `paintress_update` | shallow-merge attributes on one node |
 | `paintress_insert` | insert a child node; returns the generated id |
 | `paintress_delete` / `paintress_move` | remove a subtree / reparent or reorder |
