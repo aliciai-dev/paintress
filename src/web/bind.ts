@@ -17,9 +17,10 @@ import { defaultRouteIpv4, interopEnabled, isWsl, windowsSystem32 } from '../sha
  *   2. 真正 listen：WSL 内冲突在这里暴露，失败才换下一个候选；
  *   3. 端到端复核：从 Windows 侧取 `/api/ping`，校验 nonce —— 只信身份，不信 200。
  *
- * 阶梯：127.0.0.1 × [6033, 6133, 6233] → 0.0.0.0 × [6033, 6133, 6233]，最多 6 次。
- * 兜底的 0.0.0.0 之所以有效：Windows 直连 WSL 网卡地址不经过 wslrelay，端口被宿主保留也不影响
- * （实测保留端口上 localhost 连不通、WSL IP 返回 200）。
+ * 阶梯（2026-12-30 修订）：127.0.0.1 × [6033, 6133, 6233] → WSL 网卡地址 × 同三端口，最多 6 次。
+ * 兜底不再绑 0.0.0.0：只绑 defaultRouteIpv4 得到的那一个地址（`bind: 'host'`）。
+ * Windows 直连 WSL 网卡地址不经过 wslrelay，端口被宿主保留也不影响
+ * （实测保留端口上 localhost 连不通、WSL IP 返回 200）。只有显式 `--bind all` 才绑 0.0.0.0。
  */
 
 /** 默认端口：60 号肉身成圣远征队 + 33 号远征队 */
@@ -52,7 +53,7 @@ export interface BindAttempt {
 export interface AccessInfo {
   /** 完整登入地址（含协议与端口） */
   url: string;
-  /** URL 里的主机名：loopback 是 localhost，all 是 WSL 网卡地址 */
+  /** URL 里的主机名：loopback 是 localhost；host / all 用 WSL 网卡地址（all 的监听面仍是 0.0.0.0） */
   host: string;
   bind: BindMode;
   /** Windows 侧可达性：ok=实测可达，unavailable=interop 不可用（未验证），skipped=不在 WSL */
@@ -100,7 +101,7 @@ export interface BindOptions {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** 单个候选的探测预算：loopback 要走 wslrelay 接管（实测 300ms–1.06s），all 是直连 */
+/** 单个候选的探测预算：loopback 要走 wslrelay 接管（实测 300ms–1.06s），host / all 是直连 */
 const PROBE_BUDGET_MS: Record<BindMode, number> = { loopback: 2000, host: 600, all: 600 };
 const PROBE_INTERVAL_MS = 150;
 /** 单次 Windows 进程调用的硬超时；端到端探测会按剩余预算收紧它 */

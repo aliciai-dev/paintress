@@ -1,11 +1,11 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { startDaemon, type DaemonHandle } from '../src/web/daemon.js';
 import { sendRequest, attachPersistent, isDaemonRunning } from '../src/web/client.js';
 import { connect } from 'node:net';
-import { deriveProjectName, safeJoin, sanitizeProjectName, socketPath } from '../src/web/paths.js';
+import { deriveProjectName, lockPath, pidPath, safeJoin, sanitizeProjectName, socketPath } from '../src/web/paths.js';
 import { DEFAULT_DEPTH, MAX_DEPTH, Registry } from '../src/web/registry.js';
 
 const PROJECT = 'test-proj';
@@ -304,6 +304,15 @@ describe('HTTP 路由', () => {
     expect(svg.headers.get('content-security-policy')).toBe('sandbox');
   });
 
+  it('/files 放行字体注册表用的项目 CSS（source.kind=css）', async () => {
+    writeFileSync(join(projectDir, 'project-font.css'), '@font-face{font-family:Demo;src:url(font.woff2)}');
+    const res = await fetch(`${baseUrl}/files/${PROJECT}/project-font.css`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/css; charset=utf-8');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await res.text()).toContain('@font-face');
+  });
+
   it('POST /api/marks、DELETE /api/marks、POST /api/fonts 缺 x-paintress 头 → 403', async () => {
     const post = await fetch(`${baseUrl}/api/marks`, {
       method: 'POST',
@@ -368,6 +377,27 @@ describe('关停契约', () => {
     expect(elapsed).toBeLessThan(4000);
     expect(isDaemonRunning()).toBe(false);
     sock.destroy();
+    daemon = await startDaemon({ port: 0, quiet: true });
+    baseUrl = `http://127.0.0.1:${daemon.port}`;
+  }, 20_000);
+
+  it('未捕获异常：优雅关停、释放锁，并非零退出', async () => {
+    await daemon.close();
+    const d = await startDaemon({ port: 0, idleTimeoutMs: 10 * 60_000, idleCheckMs: 50, quiet: true });
+    // onFatal 的「2s 后强退」和 shutdown 完成后的 exit 都必须被截住；
+    // 等过强退窗口再恢复，避免真的把 vitest worker 退出。
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      process.emit('uncaughtException', new Error('review-fatal-probe'));
+      await d.close();
+      await new Promise((r) => setTimeout(r, 2200));
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(existsSync(lockPath())).toBe(false);
+      expect(existsSync(pidPath())).toBe(false);
+      expect(existsSync(socketPath())).toBe(false);
+    } finally {
+      exitSpy.mockRestore();
+    }
     daemon = await startDaemon({ port: 0, quiet: true });
     baseUrl = `http://127.0.0.1:${daemon.port}`;
   }, 20_000);

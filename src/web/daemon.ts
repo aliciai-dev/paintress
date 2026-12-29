@@ -81,6 +81,9 @@ function mimeOf(filePath: string): string {
 const FILE_ALLOW_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.avif',
   '.svg', '.woff', '.woff2', '.ttf', '.otf',
+  // 字体注册表的 `source.kind: 'css'` 会把项目内 CSS 作为 <link> 样式表加载；
+  // 它不是脚本，属于字体资源的一部分，必须和字体文件一起放行。
+  '.css',
 ]);
 
 /** 隐藏文件/隐藏目录（路径任一段以 `.` 开头）也拒掉 */
@@ -169,7 +172,8 @@ export interface DaemonOptions {
   updateCheck?: boolean;
   /**
    * 绑定偏好：auto（默认，走端口阶梯）、loopback（只绑 127.0.0.1）、all（只绑 0.0.0.0）。
-   * WSL 里宿主 localhost 转发被保留段挡住时，all 是兜底：宿主直连网卡地址。
+   * WSL 里宿主 localhost 转发被保留段挡住时，auto 兜底改绑 WSL 网卡单 IP（`access.bind: 'host'`）；
+   * 只有显式 all 才把查看器暴露到整个局域网。
    */
   bind?: BindPreference;
   /** 测试用：不写死端口 */
