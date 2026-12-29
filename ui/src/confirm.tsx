@@ -34,12 +34,15 @@ export function Modal(props: ModalProps) {
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
+      // 只关这一层弹窗，别让 window 上的快捷键处理再关掉后面的属性面板 / 笔记抽屉
+      ev.stopPropagation();
       props.onClose();
     }
   };
 
   return (
     <Show when={props.open}>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩点击关闭只是鼠标辅助入口，键盘入口是 Escape */}
       <div
         class="modal-backdrop"
         onMouseDown={(ev) => {
@@ -85,10 +88,11 @@ export function Confirm(props: ConfirmProps) {
       initialFocus={() => confirmBtn}
       actions={
         <>
-          <button class="ghost" onClick={() => props.onCancel()}>
+          <button type="button" class="ghost" onClick={() => props.onCancel()}>
             {props.cancelLabel}
           </button>
           <button
+            type="button"
             class="ghost danger"
             ref={(el) => {
               confirmBtn = el;

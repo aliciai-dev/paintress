@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createMcpServer } from '../src/mcp/server.js';
+import { createMcpServer, shouldEnsureViewer } from '../src/mcp/server.js';
 
 /** MCP 全链路：InMemoryTransport 上跑客户端-服务端，写工具作用在临时副本上 */
 
@@ -52,6 +52,41 @@ async function call(name: string, args: Record<string, unknown>): Promise<unknow
 async function callRaw(name: string, args: Record<string, unknown>): Promise<ToolPayload> {
   return (await client.callTool({ name, arguments: args })) as unknown as ToolPayload;
 }
+
+describe('写前查看器确保范围（P1）', () => {
+  it('写动作（含 preset/font/component/establish/adjust/convert/project）拉起查看器，只读动作不拉', () => {
+    for (const [name, args] of [
+      ['paintress_update', {}],
+      ['paintress_new', {}],
+      ['paintress_preset', { action: 'set' }],
+      ['paintress_preset', { action: 'seed', apply: true }],
+      ['paintress_font', { action: 'add' }],
+      ['paintress_component', { action: 'insert' }],
+      ['paintress_component', { action: 'add' }],
+      ['paintress_establish', { apply: true }],
+      ['paintress_adjust', { apply: true }],
+      ['paintress_convert', {}],
+      ['paintress_project', {}],
+    ] as const) {
+      expect(shouldEnsureViewer(name, args), `${name} ${JSON.stringify(args)}`).toBe(true);
+    }
+
+    for (const [name, args] of [
+      ['paintress_doc_info', {}],
+      ['paintress_screenshot', {}],
+      ['paintress_preset', { action: 'list' }],
+      ['paintress_preset', {}],
+      ['paintress_font', { action: 'list' }],
+      ['paintress_font', {}],
+      ['paintress_component', { action: 'list' }],
+      ['paintress_establish', {}],
+      ['paintress_adjust', {}],
+      ['paintress_project', { ensure: false }],
+    ] as const) {
+      expect(shouldEnsureViewer(name, args), `${name} ${JSON.stringify(args)}`).toBe(false);
+    }
+  });
+});
 
 describe('工具发现', () => {
   it('注册 23 个工具', async () => {

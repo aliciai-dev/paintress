@@ -67,6 +67,12 @@ function resolveThemed(v: unknown, theme: ThemeContext): VarValue | undefined {
 
 export function makeVarResolver(doc: PenDocument, warnings: Warnings, theme: ThemeContext = {}): VarResolver {
   const vars = doc.variables ?? {};
+  const warned = new Set<string>();
+  const warn = (message: string): void => {
+    if (warned.has(message)) return;
+    warned.add(message);
+    warnings.push(message);
+  };
 
   // lookup 必须绑在「本次作用域」上：早期实现把它写在 make 外面，withTheme 换了 scope
   // 仍然按根主题查，于是子树的 light/loose 主题等于没生效（整份稿子都渲染成第一项）。
@@ -77,16 +83,41 @@ export function makeVarResolver(doc: PenDocument, warnings: Warnings, theme: The
       return resolveThemed(def['value'], scope);
     };
 
+    /** 变量允许引用另一个变量（`$brand` 的 value 是 `$blue`）：沿链解到底，环与缺失都显式报出来 */
+    const follow = (startName: string): { value?: VarValue; missing?: string; cycle?: string } => {
+      const chain: string[] = [];
+      let name = startName;
+      for (;;) {
+        if (chain.includes(name)) {
+          const from = chain.indexOf(name);
+          const ring = [...chain.slice(from), name].map((n) => `$${n}`).join(' → ');
+          return { cycle: ring };
+        }
+        chain.push(name);
+        const val = lookup(name);
+        if (val === undefined) return { missing: `$${name}` };
+        if (typeof val === 'string' && VARIABLE_NAME.test(val)) {
+          name = val.slice(1);
+          continue;
+        }
+        return { value: val };
+      }
+    };
+
     return {
       resolve(input: string): string {
         // 只有形如 $name 的才是变量引用；普通文本（如“$5 起”）原样返回
         if (!VARIABLE_NAME.test(input)) return input;
-        const val = lookup(input.slice(1));
-        if (val === undefined) {
-          warnings.push(`未定义变量 ${input}，按原样输出`);
+        const r = follow(input.slice(1));
+        if (r.cycle !== undefined) {
+          warn(`变量循环引用：${r.cycle}，按原样输出`);
           return input;
         }
-        return String(val);
+        if (r.value === undefined) {
+          warn(r.missing !== input ? `未定义变量 ${r.missing}（由 ${input} 引用），按原样输出` : `未定义变量 ${input}，按原样输出`);
+          return input;
+        }
+        return String(r.value);
       },
 
       resolveNum(input: unknown): number | undefined {
@@ -96,9 +127,10 @@ export function makeVarResolver(doc: PenDocument, warnings: Warnings, theme: The
             const n = Number(input);
             return Number.isFinite(n) ? n : undefined;
           }
-          const val = lookup(input.slice(1));
-          if (typeof val === 'number') return val;
-          warnings.push(`数字变量 ${input} 解析失败，按缺省处理`);
+          const r = follow(input.slice(1));
+          if (typeof r.value === 'number') return r.value;
+          if (r.cycle !== undefined) warn(`变量循环引用：${r.cycle}，数字变量 ${input} 按缺省处理`);
+          else warn(`数字变量 ${input} 解析失败，按缺省处理`);
           return undefined;
         }
         return undefined;
@@ -108,16 +140,17 @@ export function makeVarResolver(doc: PenDocument, warnings: Warnings, theme: The
         if (typeof input === 'boolean') return input;
         if (typeof input === 'string') {
           if (!VARIABLE_NAME.test(input)) return input === 'true';
-          const val = lookup(input.slice(1));
-          if (typeof val === 'boolean') return val;
-          warnings.push(`布尔变量 ${input} 解析失败，按缺省处理`);
+          const r = follow(input.slice(1));
+          if (typeof r.value === 'boolean') return r.value;
+          if (r.cycle !== undefined) warn(`变量循环引用：${r.cycle}，布尔变量 ${input} 按缺省处理`);
+          else warn(`布尔变量 ${input} 解析失败，按缺省处理`);
           return undefined;
         }
         return undefined;
       },
 
       has(name: string): boolean {
-        return lookup(name) !== undefined;
+        return follow(name).value !== undefined;
       },
 
       theme: () => scope,

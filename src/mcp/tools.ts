@@ -451,7 +451,7 @@ export const TOOLS: Record<string, ToolDef> = {
       const dir = optStr(a, 'dir');
       const project = optStr(a, 'project');
       const depth = optNum(a, 'depth');
-      let info;
+      let info: Awaited<ReturnType<typeof ensureViewer>>;
       try {
         info = await ensureViewer({
           ...(dir !== undefined ? { dir } : {}),
@@ -1013,6 +1013,7 @@ export const TOOLS: Record<string, ToolDef> = {
       'Project component library: list, insert a copy into a design (fresh ids, no live link), add a subtree as a component.',
     inputSchema: {
       action: z.enum(['list', 'insert', 'add']),
+      name: z.string().optional(),
       path: z.string().optional().describe('Design file or project dir; for insert this is the target design'),
       id: z.string().optional().describe('Component id'),
       parent: z.string().optional().describe("parent id or 'root'"),
@@ -1201,7 +1202,7 @@ export const TOOLS: Record<string, ToolDef> = {
     },
     run: async (a) => {
       const browser = findBrowser();
-      if (!browser) throw new Error('未找到可用浏览器：安装 Chromium/Chrome，或设置 PTR_BROWSER');
+      if (!browser) throw new Error('未找到可用浏览器：运行 npx playwright install chromium 安装，或设置 PTR_BROWSER 指向可执行文件');
       const board = typeof a['board'] === 'string' ? a['board'] : '';
       const res = await screenshotPen(reqStr(a, 'path'), reqStr(a, 'out'), {
         ...(typeof a['scale'] === 'number' ? { scale: a['scale'] as number } : {}),

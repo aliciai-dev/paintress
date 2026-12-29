@@ -183,3 +183,15 @@
 - **后果**：`paintress_insert` 响应由字符串变 `{ id, renamed }`；重复 id / 坏字段从 warning 升 error（写路径拒写，读仍可看）；节点 id `root` 被保留；`AccessInfo.bind` 多 `'host'`；README 写明首次写入会重排整个文件。
 - **证据**：`specs/按建议的8项全修的方案出spec.md`、本轮变更记录。
 - **日期**：2026-12-30
+
+### D-015 — 1.0 前第二轮核心正确性加固（跨项目写入、静默渲染错误、跨平台安装/交互）
+
+- **背景**（2026-12-30）：第一轮收口后复盘发现剩余非本轮引入但会直接影响 1.0 可信度的问题：查看器预设面板跨项目残留可写错项目、渲染器多处静默画错（`path` 非纯色黑块/描边画成外框、尖角多边形描边被 clip 裁掉、纯色压不过渐变、未设 `textGrowth` 宽高生效、变量二级引用不解、渐变描边静默丢、截图相对图片丢失）、macOS/Windows 截图浏览器发现缺失、install/doctor 退出码误导、CLI 与 MCP schema 不一致，以及查看器键盘/跨文件标记/导出失败导航与 daemon 浏览存活判据缺陷。规格 `specs/1.0-pre-hardening.md`。
+- **决定**：
+  1. `fillsToCss` 叠放严格按「文档后画在前」映射到 CSS 图层（栈底纯色可作 `background-color`，中层纯色转图层）；`path` 与非纯色/带描边阴影多边形走 SVG 矢量填充 + `<clipPath>`/`<foreignObject>` + 非缩放 `<path>` 描边；`textGrowth` 未设忽略宽高；变量多级解析带环检测；渐变/图像描边不再静默丢；截图注入 `<base>` 与本地文件读取许可并等字体与有界 `load`。
+  2. `findBrowser` 覆盖 Linux/macOS/Windows 常见安装路径、PATH 与各自 Playwright 缓存（数字版本排序，认 `PLAYWRIGHT_BROWSERS_PATH`）。
+  3. CLI 与 MCP 共用 `z.object(inputSchema)` 校验；`install`/`doctor` 写入失败或非零有效目标返回退出码 1 与 `ok:false`，保留 `paintress.env` 等附加字段，Codex 行内/点写法 TOML 幂等识别；未知子命令/选项统一退出码 2。
+  4. 查看器切项目清空预设/组件并收起面板、异步响应按项目校验；按钮 Space 原生可用、弹窗 Escape 不穿透；跨文件标记自动定位；导出用 Blob 下载不导航；SSE 断线显示重连提示并在 `onopen` 重连补同步。daemon 浏览存活只认活跃浏览器 SSE。MCP 写前 `shouldEnsureViewer` 覆盖全部会改项目文件的调用（`list`/`dry-run` 除外）。
+- **后果**：`paintress_component` 的 `inputSchema` 补回 `name`（CLI/MCP 一致）；`paintress_screenshot` / `doctor` / `install` 的退出码契约明确；部分旧渲染降级（圆角多边形渐变忽略圆角等）消除。
+- **证据**：`specs/1.0-pre-hardening.md`、本轮变更记录。
+- **日期**：2026-12-30

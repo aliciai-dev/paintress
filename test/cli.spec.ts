@@ -1,10 +1,27 @@
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { isDirectExecution, parseArgv, main, UnknownFlagError } from '../src/cli.js';
 import { findBrowser } from '../src/shot/screenshot.js';
+
+async function runMain(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const out: string[] = [];
+  const err: string[] = [];
+  // 直接保存/恢复原引用（可能已是外层 spy）：嵌套 vi.spyOn + mockRestore 会把外层 mock 还原掉
+  const prevLog = console.log;
+  const prevError = console.error;
+  console.log = ((...args: unknown[]) => void out.push(args.map(String).join(' '))) as typeof console.log;
+  console.error = ((...args: unknown[]) => void err.push(args.map(String).join(' '))) as typeof console.error;
+  try {
+    const code = await main(argv);
+    return { code, out: out.join('\n'), err: err.join('\n') };
+  } finally {
+    console.log = prevLog;
+    console.error = prevError;
+  }
+}
 
 describe('版本输出', () => {
   it('--version / -v / version 都打印包版本', async () => {
@@ -129,6 +146,72 @@ describe('main 冒烟（临时副本）', () => {
     expect(await main(['bogus-cmd', file])).toBe(2);
     expect(await main([])).toBe(2);
   });
+
+  it('CLI 与 MCP 同一套 schema：--scale 超界与 --min-uses=1 都会被拒绝', async () => {
+    const r1 = await runMain(['shot', file, join(tmp, 'bad-scale.png'), '--scale', '99']);
+    const r2 = await runMain(['establish', file, '--min-uses', '1']);
+    expect(r1.code).toBe(1);
+    expect(r2.code).toBe(1);
+    const all = r1.err + '\n' + r2.err;
+    expect(all).toContain('参数不合法');
+    expect(all).toContain('scale');
+    expect(all).toContain('minUses');
+  });
+
+  it('未知命令（无文件参数）和未知顶层选项都退出 2 并说明原因', async () => {
+    const r1 = await runMain(['frobnicate']);
+    expect(r1.code).toBe(2);
+    expect(r1.err).toContain('未知子命令：frobnicate');
+    expect(r1.err).not.toContain('缺少 <file>');
+
+    const r2 = await runMain(['--bogus']);
+    expect(r2.code).toBe(2);
+    expect(r2.err).toContain('未知选项：--bogus');
+  });
+
+  it('install/doctor：配置非法时 ok:false 且退出 1；保留 env；无客户端时非零退出', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'paintress-install-home-'));
+    const prevHome = process.env['HOME'];
+    process.env['HOME'] = home;
+    try {
+      // 空 HOME：install 检测不到客户端 → 非零
+      const empty = await runMain(['install']);
+      expect(empty.code).toBe(1);
+      expect(JSON.parse(empty.out).ok).toBe(false);
+
+      // 坏 JSON 配置（含注释）→ invalid，不动文件，exit 1 并给 snippet
+      const claudeDir = join(home, '.config', 'Claude');
+      mkdirSync(claudeDir, { recursive: true });
+      const cfgPath = join(claudeDir, 'claude_desktop_config.json');
+      const bad = '// comment\n{"mcpServers":{}}';
+      writeFileSync(cfgPath, bad, 'utf8');
+      const badInstall = await runMain(['install', 'claude']);
+      expect(badInstall.code).toBe(1);
+      const badBody = JSON.parse(badInstall.out) as { ok: boolean; results: { snippet?: string }[] };
+      expect(badBody.ok).toBe(false);
+      expect(typeof badBody.results[0]?.snippet).toBe('string');
+      expect(readFileSync(cfgPath, 'utf8')).toBe(bad);
+
+      const badDoctor = await runMain(['doctor', 'claude']);
+      expect(badDoctor.code).toBe(1);
+      expect(JSON.parse(badDoctor.out).ok).toBe(false);
+
+      // 合法 JSON + 用户自定义 env：install 成功且保留 env
+      writeFileSync(cfgPath, JSON.stringify({ mcpServers: { paintress: { command: 'old', env: { PTR_BROWSER: '/opt/chrome' } } } }), 'utf8');
+      const good = await runMain(['install', 'claude']);
+      expect(good.code).toBe(0);
+      expect(JSON.parse(good.out).ok).toBe(true);
+      const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers: { paintress: Record<string, unknown> } };
+      expect(saved.mcpServers.paintress['env']).toEqual({ PTR_BROWSER: '/opt/chrome' });
+
+      // 干净配置 doctor 退出 0
+      expect((await runMain(['doctor', 'claude'])).code).toBe(0);
+    } finally {
+      if (prevHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = prevHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   (findBrowser() !== null ? it : it.skip)('shot --scale 接受小数倍率', async () => {
     const out = join(tmp, 'fractional.png');

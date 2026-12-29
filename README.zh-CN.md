@@ -47,6 +47,8 @@ paintress 是一个给 AI agent 用的界面设计工具。你在对话里说要
 
 Node.js 22 及以上。
 
+截图与 PNG 导出需要 Chromium 系浏览器。paintress 依次查找 `PTR_BROWSER`、Linux / macOS / Windows 的常见 Chrome/Chromium/Edge 安装位置、PATH 以及 Playwright 浏览器缓存。需要 Playwright 的 Chromium 时执行：`npx playwright-core install chromium`。
+
 ## 安装
 
 ```bash
@@ -61,7 +63,7 @@ paintress install           # 写入所有检测到的客户端配置
 paintress install pi cursor # 或只写指定的客户端
 ```
 
-`install` 只合并 `paintress` 一条，文件里其他内容保持原样，改动前写 `*.bak-<时间戳>` 备份；重复执行不会改变任何东西。
+`install` 只合并 `paintress` 一条，文件里其他内容保持原样（包括你给 `paintress` 条目加的 `env` 等附加字段），改动前写 `*.bak-<时间戳>` 备份；重复执行不会改变任何东西。如果客户端配置不是合法 JSON（例如带注释的 JSONC），`install` 不会改动它，而是返回 `ok: false` 和退出码 1，并附上可直接手工合并的 `snippet`；没检测到任何客户端时的 `install` 同样返回非零退出码。Codex 已有条目（表头、`mcp_servers.paintress = {...}` 行内写法或点写法）按 `noop` 处理。
 
 ## CLI
 

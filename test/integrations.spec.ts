@@ -166,6 +166,22 @@ describe('JSON 合并', () => {
     expect(JSON.parse(plan.next ?? '').mcpServers.paintress.command).toBe('paintress');
   });
 
+  it('更新条目时保留用户加的 env / disabled 等附加字段', () => {
+    const existing = JSON.stringify({
+      mcpServers: {
+        paintress: { command: '/old/path', args: ['mcp'], env: { PTR_BROWSER: '/opt/chrome' }, disabled: false },
+      },
+    });
+    const plan = planJsonMerge(PI, '/x/mcp.json', existing, launch);
+    expect(plan.status).toBe('update');
+    expect(JSON.parse(plan.next ?? '').mcpServers.paintress).toEqual({
+      command: 'paintress',
+      args: ['mcp'],
+      env: { PTR_BROWSER: '/opt/chrome' },
+      disabled: false,
+    });
+  });
+
   it('非法 JSON → invalid，且不产出内容', () => {
     const plan = planJsonMerge(PI, '/x/mcp.json', '{ not json', launch);
     expect(plan.status).toBe('invalid');
@@ -205,6 +221,22 @@ describe('TOML（只追加，不改写）', () => {
   it('已有条目 → noop（不重复追加）', () => {
     const existing = '[mcp_servers.paintress]\ncommand = "paintress"\nargs = ["mcp"]\n';
     expect(planJsonMerge(codex, '/x/config.toml', existing, launch).status).toBe('noop');
+  });
+
+  it('Codex 行内表 / 点写法 / 内联 mcp_servers 也识别为已存在，绝不追加重复表', () => {
+    for (const text of [
+      'mcp_servers.paintress = { command = "paintress", args = ["mcp"] }\n',
+      '[mcp_servers]\npaintress = { command = "paintress", args = ["mcp"] }\n',
+      'mcp_servers = { paintress = { command = "paintress" } }\n',
+      '[mcp_servers]\n"paintress" = { command = "paintress" }\n',
+    ]) {
+      const plan = planJsonMerge(codex, '/x/config.toml', text, launch);
+      expect(plan.status, text).toBe('noop');
+      expect(plan.next).toBeNull();
+    }
+    // 别的命名空间里的 paintress 不是 mcp_servers.paintress：仍可追加
+    const other = planJsonMerge(codex, '/x/config.toml', '[other]\npaintress = 1\n', launch);
+    expect(other.status).toBe('update');
   });
 
   it('已有条目使用引号或点两侧空白时也识别，不生成重复表', () => {

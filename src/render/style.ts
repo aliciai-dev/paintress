@@ -134,16 +134,27 @@ function normSize(size: unknown, vars: VarResolver): string | null {
   return `${(w * 100).toFixed(2)}% ${(h * 100).toFixed(2)}%`;
 }
 
-/** fill 集 → background 系列声明。纯色取「最后绘制的」作 background-color（顶层语义） */
+interface FillLayer {
+  /** 纯色时给出原色；非纯色或叠放中层的纯色统一转为 linear-gradient 图层，避免 CSS 把纯色永远压在渐变底下 */
+  solid?: string;
+  image: string;
+  size?: string;
+}
+
+/**
+ * fill 集 → background 系列声明。
+ * spec：按文档顺序叠放，后画在前（数组越靠后越在上）；CSS `background-image` 越靠前越在上，
+ * 因此输出时必须倒序，且多层里的纯色要转成图层，不能塞给永远在最底层的 `background-color`。
+ * 单层纯色照旧只输出 `background-color`（常见产物保持简短）。
+ */
 export function fillsToCss(fillsRaw: unknown, vars: VarResolver, warnings: Warnings, what: string): CSSDecl[] {
   const entries = Array.isArray(fillsRaw) ? fillsRaw : fillsRaw !== undefined ? [fillsRaw] : [];
-  const decls: CSSDecl[] = [];
-  const bgImages: string[] = [];
-  let bgColor: string | undefined;
+  const stack: FillLayer[] = []; // 底 → 顶（文档顺序）
 
   for (const entry of entries) {
     if (typeof entry === 'string' || (isRecord(entry) && entry['type'] === undefined)) {
-      bgColor = colorFromFillEntry(entry, vars);
+      const color = colorFromFillEntry(entry, vars);
+      if (color !== undefined) stack.push({ solid: color, image: `linear-gradient(${color}, ${color})` });
       continue;
     }
     if (!isRecord(entry)) continue;
@@ -151,7 +162,8 @@ export function fillsToCss(fillsRaw: unknown, vars: VarResolver, warnings: Warni
     if (vars.resolveBool(entry['enabled'] as boolean | string) === false) continue;
     const kind = entry['type'];
     if (kind === 'color') {
-      bgColor = colorFromFillEntry(entry, vars);
+      const color = colorFromFillEntry(entry, vars);
+      if (color !== undefined) stack.push({ solid: color, image: `linear-gradient(${color}, ${color})` });
     } else if (kind === 'gradient') {
       const gType = entry['gradientType'];
       const stops = stopsToCssList(entry['colors'], vars);
@@ -161,44 +173,41 @@ export function fillsToCss(fillsRaw: unknown, vars: VarResolver, warnings: Warni
       }
       const rot = vars.resolveNum(entry['rotation'] as number | string) ?? 0;
       if (gType === 'linear') {
-        bgImages.push(`linear-gradient(${penAngleToCss(rot)}, ${stops})`);
+        stack.push({ image: `linear-gradient(${penAngleToCss(rot)}, ${stops})` });
       } else if (gType === 'radial') {
         // spec：center 归一化到自身包围盒（默认 0.5/0.5），size 是椭圆直径（默认整框）
         const c = normCenter(entry['center'], vars);
         const sz = normSize(entry['size'], vars);
-        bgImages.push(
-          sz === null
-            ? `radial-gradient(ellipse at ${c.x} ${c.y}, ${stops})`
-            : `radial-gradient(ellipse ${sz} at ${c.x} ${c.y}, ${stops})`,
-        );
+        stack.push({
+          image:
+            sz === null
+              ? `radial-gradient(ellipse at ${c.x} ${c.y}, ${stops})`
+              : `radial-gradient(ellipse ${sz} at ${c.x} ${c.y}, ${stops})`,
+        });
       } else if (gType === 'angular') {
-        bgImages.push(`conic-gradient(from ${penAngleToCss(rot)} at 50% 50%, ${stops})`);
+        stack.push({ image: `conic-gradient(from ${penAngleToCss(rot)} at 50% 50%, ${stops})` });
       } else {
         // gradientType 缺省按 linear（spec 未标默认，实测文件多为 linear）
-        bgImages.push(`linear-gradient(${penAngleToCss(rot)}, ${stops})`);
+        stack.push({ image: `linear-gradient(${penAngleToCss(rot)}, ${stops})` });
       }
     } else if (kind === 'image') {
       const url = entry['url'];
       if (typeof url === 'string' && url !== '') {
-        bgImages.push(`url("${url.replace(/"/g, '%22')}")`);
         const mode = entry['mode'];
-        if (mode === 'contain') decls.push(['background-size', 'contain']);
-        else if (mode === 'stretch') decls.push(['background-size', '100% 100%']);
-        else decls.push(['background-size', 'cover']);
-        decls.push(['background-position', 'center']);
-        decls.push(['background-repeat', 'no-repeat']);
+        const size = mode === 'contain' ? 'contain' : mode === 'stretch' ? '100% 100%' : 'cover';
+        stack.push({ image: `url("${url.replace(/"/g, '%22')}")`, size });
       } else {
         warnings.push(`${what}: 图像填充缺少 url，已跳过`);
       }
     } else if (kind === 'mesh_gradient') {
       const mesh = meshLayers(entry, vars);
       if (mesh !== null) {
-        bgImages.push(...mesh.images);
-        if (bgColor === undefined) bgColor = mesh.base;
+        stack.push({ solid: mesh.base, image: `linear-gradient(${mesh.base}, ${mesh.base})` });
+        for (const image of mesh.images) stack.push({ image });
       } else {
         const first = colorFromFillEntry((entry['colors'] as unknown[])?.[0], vars);
         if (first) {
-          bgColor = first;
+          stack.push({ solid: first, image: `linear-gradient(${first}, ${first})` });
           warnings.push(`${what}: mesh_gradient 网格不完整（或超过 144 格），降级为首个顶点色`);
         } else {
           warnings.push(`${what}: mesh_gradient 无法降级，已跳过`);
@@ -208,8 +217,21 @@ export function fillsToCss(fillsRaw: unknown, vars: VarResolver, warnings: Warni
       warnings.push(`${what}: shader 填充暂不支持渲染，已跳过`);
     }
   }
-  if (bgImages.length > 0) decls.unshift(['background-image', bgImages.join(', ')]);
-  if (bgColor !== undefined) decls.unshift(['background-color', bgColor]);
+
+  if (stack.length === 0) return [];
+  // background-color 画在所有 background-image 之下：只有栈底那一层是纯色时才能交给它
+  const bottom = stack[0] as FillLayer;
+  const useBaseColor = bottom.solid !== undefined;
+  const upper = useBaseColor ? stack.slice(1) : stack;
+  if (upper.length === 0) return [['background-color', bottom.solid as string]];
+  const topFirst = upper.reverse();
+  const decls: CSSDecl[] = [
+    ['background-image', topFirst.map((l) => l.image).join(', ')],
+    ['background-size', topFirst.map((l) => l.size ?? '100% 100%').join(', ')],
+    ['background-position', topFirst.map(() => 'center').join(', ')],
+    ['background-repeat', topFirst.map(() => 'no-repeat').join(', ')],
+  ];
+  if (useBaseColor) decls.unshift(['background-color', bottom.solid as string]);
   return decls;
 }
 
@@ -228,12 +250,23 @@ export function strokeToCss(node: AnyNode, vars: VarResolver, warnings: Warnings
   const stroke = node['stroke'];
   if (stroke === undefined) return [];
   const entries = Array.isArray(stroke) ? stroke : [stroke];
-  const enabled = entries.filter((e) => !(isRecord(e) && e['enabled'] === false));
+  const enabled = entries.filter((e) => !(isRecord(e) && vars.resolveBool(e['enabled'] as boolean | string) === false));
   if (enabled.length === 0) return [];
-  const firstColor = enabled.map((e) => colorFromFillEntry(e, vars)).find((c) => c !== undefined);
-  if (firstColor === undefined) return [];
+  const colorEntries = enabled
+    .map((e, index) => ({ index, color: colorFromFillEntry(e, vars) }))
+    .filter((x): x is { index: number; color: string } => x.color !== undefined);
+  const first = colorEntries[0];
+  if (first === undefined) {
+    warnings.push(`${what}: 渐变/图像描边在普通形状上暂不支持（或颜色无法解析），已按无描边处理`);
+    return [];
+  }
+  const firstColor = first.color;
   const decls: CSSDecl[] = [];
-  if (enabled.length > 1) warnings.push(`${what}: 多层描边仅渲染第一层`);
+  if (colorEntries.length > 1) {
+    warnings.push(`${what}: 多层描边仅渲染第一层`);
+  } else if (first.index > 0) {
+    warnings.push(`${what}: 前面的渐变/图像描边层已跳过，改用纯色描边层`);
+  }
 
   const alignRaw = node['strokeAlignment'];
   const align = alignRaw === 'outer' || alignRaw === 'center' ? alignRaw : 'inner';

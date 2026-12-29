@@ -2,6 +2,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { resolve } from 'node:path';
 import { TOOLS, type ToolOutput } from './mcp/tools.js';
 import { runStdioServer } from './mcp/server.js';
@@ -178,7 +179,16 @@ function parseJson<T>(text: string, what: string): T {
 async function call(tool: string, args: Record<string, unknown>): Promise<ToolOutput> {
   const def = TOOLS[tool];
   if (!def) throw new Error(`未知工具：${tool}`);
-  return await def.run(args);
+  // CLI 与 MCP 共用同一套 zod inputSchema：scale / minUses 等范围约束在两边一致
+  const parsed = z.object(def.inputSchema).safeParse(args);
+  if (!parsed.success) {
+    const lines = parsed.error.issues.map((issue) => {
+      const at = issue.path.length > 0 ? issue.path.map(String).join('.') : '(root)';
+      return `  ${at}: ${issue.message}`;
+    });
+    throw new Error(`参数不合法（与 MCP 同一套 schema）：\n${lines.join('\n')}`);
+  }
+  return await def.run(parsed.data as Record<string, unknown>);
 }
 
 /** 入口：返回退出码（可单测） */
@@ -272,6 +282,12 @@ export async function main(argv: string[]): Promise<number> {
   const [file, a1, a2] = positionals as (string | undefined)[];
 
   try {
+    // 未知子命令 / 以 `-` 开头的顶层未知选项先在这里拦下，不要掉进「缺少 <file> 参数」
+    if (!hasUsage(cmd)) {
+      console.error(cmd.startsWith('-') ? `未知选项：${cmd}` : `未知子命令：${cmd}`);
+      console.error(`\n${TOP_USAGE}\n（paintress help 查看全部命令）`);
+      return 2;
+    }
     if (cmd === 'mcp') {
       await runStdioServer();
       return 0;
@@ -379,24 +395,34 @@ export async function main(argv: string[]): Promise<number> {
             client: spec.id,
             path,
             status: plan.status,
-            detail: plan.detail,
-            ...(spec.format === 'toml' ? { snippet: tomlSnippet(launch) } : {}),
+            detail: `${plan.detail}；可手工合并 snippet（用 paintress mcp-config ${spec.id} 也可查看）`,
+            snippet: spec.format === 'toml' ? tomlSnippet(launch) : jsonSnippet(spec, launch),
           });
           continue;
         }
         const backup = plan.status === 'noop' ? null : applyPlan(path, plan.next, dryRun).backup;
         results.push({ client: spec.id, path, status: plan.status, detail: plan.detail, backup, dryRun });
       }
+      const invalidCount = results.filter((r) => r['status'] === 'invalid').length;
+      const noClient = cmd === 'install' && results.length === 0;
+      // 配置没写进去就绝不能用 ok:true / 退出码 0 骗过 agent（agent 会据此判断「装好了」）
+      const okAll = invalidCount === 0 && !noClient;
+      const errorText =
+        invalidCount > 0
+          ? `${invalidCount} 个客户端配置文件不是合法 JSON/未写入，请手工合并结果里的 snippet`
+          : noClient
+            ? '未检测到已安装的 MCP 客户端；请用 paintress install <client-id> 点名安装'
+            : undefined;
       console.log(
         JSON.stringify(
           cmd === 'doctor'
-            ? { ok: true, launch, results, net: await diagnoseNetwork(), daemon: await daemonSnapshot() }
-            : { ok: true, launch, results },
+            ? { ok: invalidCount === 0, ...(errorText !== undefined && invalidCount > 0 ? { error: errorText } : {}), launch, results, net: await diagnoseNetwork(), daemon: await daemonSnapshot() }
+            : { ok: okAll, ...(errorText !== undefined ? { error: errorText } : {}), launch, results },
           null,
           2,
         ),
       );
-      return 0;
+      return okAll ? 0 : 1;
     }
     if (cmd === 'attach') {
       if (!file) throw new Error('用法：paintress attach <name>');

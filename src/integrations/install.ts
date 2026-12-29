@@ -51,6 +51,35 @@ export interface InstallPlan {
   detail: string;
 }
 
+/**
+ * 在 Codex TOML 里是否已经存在 paintress 声明。
+ * 除了 `[mcp_servers.paintress]` 表头，还认：
+ * - 根段或 `[mcp_servers]` 段内的行内表 `paintress = {...}` / `mcp_servers.paintress = {...}`
+ * - 根段整表行内写法 `mcp_servers = { ... }`（不自动改写，避免破坏内联结构）
+ */
+export function hasTomlPaintressEntry(text: string): boolean {
+  const keyName = '(?:paintress|"paintress"|\'paintress\')';
+  const headerRe = new RegExp(`^\\s*\\[\\s*mcp_servers\\s*\\.\\s*${keyName}\\s*\\]\\s*(?:#.*)?$`, 'm');
+  if (headerRe.test(text)) return true;
+
+  let section = '';
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/(^|\s)#.*$/, '').trim();
+    if (line === '') continue;
+    const sec = /^\[([^\]]+)\]$/.exec(line);
+    if (sec) {
+      section = sec[1]!.replace(/\s+/g, '');
+      continue;
+    }
+    if (/^mcp_servers\s*=\s*\{/.test(line) && section === '') return true;
+    const dotted = new RegExp(`^mcp_servers\\s*\\.\\s*${keyName}\\s*=`).test(line);
+    if (dotted && section === '') return true;
+    const local = new RegExp(`^${keyName}\\s*=`).test(line);
+    if (local && section === 'mcp_servers') return true;
+  }
+  return false;
+}
+
 /** 纯函数：把 paintress 条目并入现有配置文本 */
 export function planJsonMerge(
   spec: ClientSpec,
@@ -64,8 +93,8 @@ export function planJsonMerge(
   if (spec.format === 'toml') {
     const snippet = tomlSnippet(launch);
     if (existing === null) return { ...base, status: 'create', next: snippet, detail: '将创建配置文件并写入条目' };
-    // 允许已有的引号表名与点两侧空白；否则追加同一个逻辑表会生成非法 TOML。
-    if (/^\s*\[\s*mcp_servers\s*\.\s*(?:paintress|"paintress"|'paintress')\s*\]\s*$/m.test(existing)) {
+    // 已存在任何形式（含行内表/点写法/内联 mcp_servers）时不追加重复表，避免生成非法 TOML。
+    if (hasTomlPaintressEntry(existing)) {
       return { ...base, status: 'noop', detail: '条目已存在（TOML 不自动改写）' };
     }
     const next = `${existing.replace(/\s*$/, '')}\n\n${snippet}`;
@@ -90,11 +119,13 @@ export function planJsonMerge(
   const table = readTable(root, rootPath);
   const entry = buildEntry(spec, launch, layout);
   const current = table['paintress'];
-  if (JSON.stringify(current) === JSON.stringify(entry)) {
+  // 保留用户手工加在该条目上的字段（env / disabled 等），只覆盖我们托管的 command/args/type
+  const merged = isRecord(current) ? { ...current, ...entry } : entry;
+  if (isRecord(current) && JSON.stringify(current) === JSON.stringify(merged)) {
     return { ...base, status: 'noop', next: JSON.stringify(root, null, 2) + '\n', detail: '条目已是最新' };
   }
   const existed = current !== undefined;
-  table['paintress'] = entry;
+  table['paintress'] = merged;
   writeTable(root, rootPath, table);
   return {
     ...base,

@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { startDaemon, type DaemonHandle } from '../src/web/daemon.js';
+import { isBrowserActive, startDaemon, type DaemonHandle } from '../src/web/daemon.js';
 import { sendRequest, attachPersistent, isDaemonRunning } from '../src/web/client.js';
 import { connect } from 'node:net';
 import { deriveProjectName, lockPath, pidPath, safeJoin, sanitizeProjectName, socketPath } from '../src/web/paths.js';
@@ -404,6 +404,12 @@ describe('关停契约', () => {
 });
 
 describe('纯函数', () => {
+  it('浏览器存活只看活跃 SSE：不看 HTTP 轮询是否超过 30s（P1）', () => {
+    expect(isBrowserActive(1)).toBe(true);
+    expect(isBrowserActive(2)).toBe(true);
+    expect(isBrowserActive(0)).toBe(false);
+  });
+
   it('sanitizeProjectName 清除危险字符，但保留目录层级 `/`', () => {
     expect(sanitizeProjectName('../etc')).toBe('etc');
     expect(sanitizeProjectName('a/b c')).toBe('a/b-c');

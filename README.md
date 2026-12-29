@@ -47,6 +47,8 @@ Which directory that root is gets resolved, not guessed: `paintress.json` at the
 
 Node.js 22 or newer.
 
+Screenshots and PNG export need a Chromium-based browser. paintress checks `PTR_BROWSER` first, then Chrome/Chromium/Edge in standard install locations on Linux, macOS and Windows, then Playwright's browser cache. To install Playwright's Chromium: `npx playwright-core install chromium`.
+
 ## Install
 
 ```bash
@@ -61,7 +63,7 @@ paintress install           # write the MCP entry into every detected client con
 paintress install pi cursor # or only the ones you name
 ```
 
-`install` merges a single entry, preserves everything else in the file, and writes a `*.bak-<timestamp>` backup before touching it. Running it twice changes nothing.
+`install` merges a single entry, preserves everything else in the file (including extra fields you put on the `paintress` entry such as `env`), and writes a `*.bak-<timestamp>` backup before touching it. Running it twice changes nothing. If a client config is not valid JSON (for example, JSONC with comments) `install` leaves it untouched and returns `ok: false` with exit code 1 plus a ready-to-merge `snippet`; an `install` that detects no client also exits non-zero. Codex entries that already exist (table, inline `mcp_servers.paintress = {...}` or dotted) are treated as `noop`.
 
 ## CLI
 

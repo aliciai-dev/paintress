@@ -8,7 +8,8 @@ import { autoRegister, closeViewerHandles, ensureViewer } from '../web/autoregis
 const SERVER_NAME = 'paintress';
 const SERVER_VERSION = VERSION;
 
-const WRITE_TOOLS = new Set([
+/** 恒会写文件的节点级工具 */
+const NODE_WRITE_TOOLS = new Set([
   'paintress_new',
   'paintress_update',
   'paintress_insert',
@@ -16,6 +17,23 @@ const WRITE_TOOLS = new Set([
   'paintress_move',
   'paintress_batch',
 ]);
+
+/**
+ * 这次调用会不会改项目/设计稿文件：决定写前是否要 ensure 查看器。
+ * 旧实现只认 6 个节点写工具，preset seed --apply / font add / component insert / establish --apply 等
+ * 第一次写入都不会拉起查看器，和 instructions 的承诺不一致。
+ */
+export function shouldEnsureViewer(name: string, args: Record<string, unknown>): boolean {
+  if (NODE_WRITE_TOOLS.has(name)) return true;
+  if (name === 'paintress_convert') return true;
+  if (name === 'paintress_preset' || name === 'paintress_font' || name === 'paintress_component') {
+    const action = typeof args['action'] === 'string' ? args['action'] : 'list';
+    return action !== 'list';
+  }
+  if (name === 'paintress_establish' || name === 'paintress_adjust') return args['apply'] === true;
+  if (name === 'paintress_project') return args['ensure'] !== false;
+  return false;
+}
 
 export interface McpServerOptions {
   /**
@@ -34,7 +52,9 @@ export function createMcpServer(opts: McpServerOptions = {}): McpServer {
       { description: def.description, inputSchema: def.inputSchema },
       async (args) => {
         try {
-          if (opts.ensureViewerBeforeWrite === true && WRITE_TOOLS.has(name)) await ensureViewerQuiet();
+          if (opts.ensureViewerBeforeWrite === true && shouldEnsureViewer(name, args as Record<string, unknown>)) {
+            await ensureViewerQuiet();
+          }
           const payload = await def.run(args as Record<string, unknown>);
           return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] };
         } catch (cause) {

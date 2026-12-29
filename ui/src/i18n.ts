@@ -20,6 +20,7 @@ export interface Messages {
   findBoard: string;
   findBoardHint: string;
   liveReload: string;
+  reconnecting: string;
   refreshList: string;
   pickProject: string;
   pickFile: string;
@@ -160,6 +161,7 @@ const MESSAGES: Record<Lang, Messages> = {
     fontBadge: (loaded, total) => `字体 ${loaded}/${total}`,
     fontMissing: (list) => `字体缺失：${list}（已用替代字体）`,
     fontTitle: (total) => `${total} 个字体已加载`,
+    reconnecting: '连接断开，正在重连…',
     exportFrame: '导出 PNG',
     exportScale: '倍率',
     quickSwitch: '切换设计稿',
@@ -254,6 +256,7 @@ const MESSAGES: Record<Lang, Messages> = {
     fontBadge: (loaded, total) => `Fonts ${loaded}/${total}`,
     fontMissing: (list) => `Missing fonts: ${list} (substituted)`,
     fontTitle: (total) => `${total} fonts loaded`,
+    reconnecting: 'Connection lost, reconnecting…',
     exportFrame: 'Export PNG',
     exportScale: 'Scale',
     quickSwitch: 'Switch file',

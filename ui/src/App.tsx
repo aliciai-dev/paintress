@@ -10,10 +10,10 @@ import {
   fetchMarks,
   fetchNode,
   fetchProjectChanges,
-  exportUrl,
   fetchNotes,
   fetchPresets,
   fetchProjects,
+  fetchExportPng,
   postFontReport,
   setPresetValue,
   registryEventsUrl,
@@ -166,6 +166,7 @@ export default function App() {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [crumbs, setCrumbs] = createSignal<Crumb[]>([]);
   const [error, setError] = createSignal<string | null>(null);
+  const [disconnected, setDisconnected] = createSignal(false);
   const [daemonInfo, setDaemonInfo] = createSignal<DaemonInfo>({});
   const [reloadKey, setReloadKey] = createSignal(0);
   const [live, setLive] = createSignal(true);
@@ -301,9 +302,11 @@ export default function App() {
 
   async function loadMarks(project: string): Promise<void> {
     try {
-      setMarks((await fetchMarks(project)).marks);
+      const res = await fetchMarks(project);
+      if (activeProject() !== project) return;
+      setMarks(res.marks);
     } catch {
-      setMarks([]);
+      if (activeProject() === project) setMarks([]);
     }
   }
 
@@ -384,12 +387,21 @@ export default function App() {
     setSelectedId(null);
     setCrumbs([]);
     setFileMeta({});
+    setMarks([]);
+    // 预设/组件属于具体项目：切项目时必须清掉旧数据并收起面板，
+    // 否则人还在看 A 的面板、写入却走 B 的 activeProject，会把 A 的键值写进 B（P0-1）
+    setPresets([]);
+    setPresetGroups({});
+    setComponents([]);
+    if (panel() === 'presets' || panel() === 'components') setPanel(null);
     try {
       const res = await fetchFiles(name);
+      if (activeProject() !== name) return; // 慢响应回来时已经切到别的项目：整包丢弃
       setFiles(res.files);
       applyFileStats(name, res.meta);
       setError(null);
     } catch (cause) {
+      if (activeProject() !== name) return;
       setFiles([]);
       setError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -441,7 +453,11 @@ export default function App() {
     void loadProjectChanges(p);
   }
 
+  /** 跨文件标记待定位：新文档 bindFrame 完成后应用 */
+  let pendingMarkFocus: { nodeId: string; file: string } | null = null;
+
   function openFile(file: string): void {
+    pendingMarkFocus = null;
     setActiveFile(file);
     setSelectedId(null);
     setCrumbs([]);
@@ -454,11 +470,13 @@ export default function App() {
   async function loadNotes(project: string, file: string): Promise<void> {
     try {
       const res = await fetchNotes(project, file);
+      if (activeProject() !== project || activeFile() !== file) return;
       setNoteExists(res.exists);
       setNoteMarkdown(res.markdown ?? null);
       setNoteError(null);
       if (!res.exists) setNotesOpen(false);
     } catch (cause) {
+      if (activeProject() !== project || activeFile() !== file) return;
       setNoteExists(false);
       setNoteMarkdown(null);
       setNoteError(cause instanceof Error ? cause.message : String(cause));
@@ -468,18 +486,21 @@ export default function App() {
   async function loadPresets(project: string): Promise<void> {
     try {
       const res = await fetchPresets(project);
+      if (activeProject() !== project) return;
       setPresets(res.items);
       setPresetGroups(res.groups ?? {});
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeProject() === project) setError(cause instanceof Error ? cause.message : String(cause));
     }
   }
 
   async function loadComponents(project: string): Promise<void> {
     try {
-      setComponents((await fetchComponents(project)).items);
+      const res = await fetchComponents(project);
+      if (activeProject() !== project) return;
+      setComponents(res.items);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeProject() === project) setError(cause instanceof Error ? cause.message : String(cause));
     }
   }
 
@@ -489,11 +510,13 @@ export default function App() {
     if (p === null) return;
     try {
       const res = await setPresetValue(p, key, value);
+      if (activeProject() !== p) return;
       setPresets(res.items);
       setPresetGroups(res.groups ?? {});
       setReloadKey((n) => n + 1);
       setError(null);
     } catch (cause) {
+      if (activeProject() !== p) return;
       setError(cause instanceof Error ? cause.message : String(cause));
       void loadPresets(p);
     }
@@ -605,6 +628,19 @@ export default function App() {
     // 注册表通道：项目增删 / 目录里新增设计稿 → 列表自动更新（不需要 F5）。
     // 事件里已经带全量项目信息，所以能同一帧把行加/删掉，不必再等一次接口往返。
     const registrySource = new EventSource(registryEventsUrl());
+    let registryWasDisconnected = false;
+    registrySource.onerror = () => {
+      registryWasDisconnected = true;
+      if (!closed()) setDisconnected(true);
+    };
+    registrySource.onopen = () => {
+      setDisconnected(false);
+      // 断线期间漏掉的 projects / designs 不会重发：重连成功后主动补拉一次
+      if (registryWasDisconnected) {
+        registryWasDisconnected = false;
+        if (!closed()) void refreshRegistry();
+      }
+    };
     registrySource.addEventListener('projects', (ev) => {
       const data = (ev as MessageEvent<string>).data;
       let next: ProjectInfo[] | null = null;
@@ -670,22 +706,26 @@ export default function App() {
       clearInterval(versionPoll);
     });
 
-    // 焦点在父页面时也要能：空格临时平移、Ctrl+0/Shift+1 视口快捷键
-    const isTyping = (ev: KeyboardEvent): boolean => {
+    // 焦点在父页面时也要能：空格临时平移、Ctrl+0/Shift+1 视口快捷键。
+    // 但按钮/链接/表单控件上的空格要留给原生激活，弹窗打开时空格平移与 Esc 都不能穿透到背后页面。
+    const isInteractiveTarget = (ev: KeyboardEvent): boolean => {
       const el = ev.target as HTMLElement | null;
-      return el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.isContentEditable === true;
+      const tag = el?.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        el?.isContentEditable === true
+      );
     };
+    const modalOpen = (): boolean => pending() !== null || showUpdate() || switcherOpen();
     const onKey = (ev: KeyboardEvent): void => {
-      if (isTyping(ev)) return;
-      // Ctrl/Cmd+K：快速切换设计稿（输入框里不拦，见 specs/viewer-file-switcher.md）
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
-        if (activeProject() !== null && files().length > 0) {
-          ev.preventDefault();
-          setSwitcherOpen(true);
-        }
-        return;
-      }
       if (ev.key === 'Escape') {
+        // Modal 已自行处理并 stopPropagation；兜底也判一次，避免冒泡到 window 时双重关闭
+        if (modalOpen()) return;
+        if (ev.target instanceof HTMLElement && ev.target.closest('.modal') !== null) return;
         if (panel() !== null) {
           setPanel(null);
           ev.preventDefault();
@@ -696,8 +736,19 @@ export default function App() {
           ev.preventDefault();
           return;
         }
+        return;
+      }
+      if (isInteractiveTarget(ev)) return;
+      // Ctrl/Cmd+K：快速切换设计稿（输入框里不拦，见 specs/viewer-file-switcher.md）
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        if (!modalOpen() && activeProject() !== null && files().length > 0) {
+          ev.preventDefault();
+          setSwitcherOpen(true);
+        }
+        return;
       }
       if (ev.key === ' ' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (modalOpen()) return;
         viewportCtl?.setSpace(true);
         ev.preventDefault();
         return;
@@ -1084,6 +1135,12 @@ export default function App() {
     doc.addEventListener('mousemove', onFrameMove, true);
     applyHighlight();
     void applyChanges();
+    // 跨文件点标记：切稿后的这一帧刚绑定完，自动选中并居中到原标记节点
+    const pendingFocus = pendingMarkFocus;
+    if (pendingFocus !== null && pendingFocus.file === activeFile()) {
+      pendingMarkFocus = null;
+      focusNodeById(pendingFocus.nodeId);
+    }
   }
 
   /// 有持久化则恢复，否则适配整画布
@@ -1104,13 +1161,33 @@ export default function App() {
     return all.length === 1 ? (all[0]?.id ?? null) : null;
   }
 
-  /** 单帧导出：走浏览器原生下载（Content-Disposition），不把 PNG 读进内存 */
+  /** 单帧导出：fetch 拿 Blob 再触发下载；失败只出横幅，不把查看器页面导航到 JSON 错误页 */
   function downloadFrame(): void {
     const project = activeProject();
     const file = activeFile();
     const board = exportBoardId();
     if (project === null || file === null || board === null) return;
-    window.location.href = exportUrl(project, file, board, exportScale());
+    const scale = exportScale();
+    void (async () => {
+      try {
+        const { blob, filename } = await fetchExportPng(project, file, board, scale);
+        const url = URL.createObjectURL(blob);
+        try {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+        }
+        setError(null);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    })();
   }
 
   function focusBoard(id: string | null, reveal = false): void {
@@ -1203,10 +1280,12 @@ export default function App() {
         ...(el.dataset['nodeType'] !== undefined ? { type: el.dataset['nodeType'] } : {}),
         path: segmentsOf(chain),
       });
-      setMarks((await fetchMarks(project)).marks);
+      const marksRes = await fetchMarks(project);
+      if (activeProject() !== project) return;
+      setMarks(marksRes.marks);
       setError(null);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeProject() === project) setError(cause instanceof Error ? cause.message : String(cause));
     }
   }
 
@@ -1335,6 +1414,23 @@ export default function App() {
       const f = activeFile();
       if (!live() || !p || !f) return;
       source = new EventSource(eventsUrl(p, f));
+      let fileWasDisconnected = false;
+      source.onerror = () => {
+        fileWasDisconnected = true;
+        if (!closed()) setDisconnected(true);
+      };
+      source.onopen = () => {
+        setDisconnected(false);
+        if (fileWasDisconnected) {
+          fileWasDisconnected = false;
+          if (!closed()) {
+            // 重连后重新渲染当前画布，并补拉断线期间的状态
+            setReloadKey((n) => n + 1);
+            void refreshRegistry();
+            void loadMarks(p);
+          }
+        }
+      };
       source.addEventListener('change', () => {
         setReloadKey((n) => n + 1);
         // 同一条 SSE 也监听同名笔记与项目预设：改任何一个都要跟上
@@ -1506,9 +1602,10 @@ export default function App() {
                         class="item"
                         classList={{ active: selectedId() === mark.nodeId }}
                         onClick={() => {
-                          // 标记记了文件：跨文件点击先切稿，避免在错误的画布上找 id
+                          // 标记记了文件：跨文件点击先切稿并登记待定位节点，新文档加载完自动选中（不用点第二次）
                           if (mark.file !== undefined && mark.file !== activeFile()) {
                             openFile(mark.file);
+                            pendingMarkFocus = { nodeId: mark.nodeId, file: mark.file };
                             return;
                           }
                           focusNodeById(mark.nodeId);
@@ -1552,6 +1649,9 @@ export default function App() {
       <main class="stage" ref={(el) => { stageEl = el; }}>
         <Show when={error()}>
           <div class="error">{error()}</div>
+        </Show>
+        <Show when={disconnected() && !closed()}>
+          <div class="error" role="status">{m().reconnecting}</div>
         </Show>
         <div class="toolbar">
           <div class="crumbs">

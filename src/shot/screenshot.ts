@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { readdirSync } from 'node:fs';
 import { chromium } from 'playwright-core';
-import { renderDocument, type BoardBox } from '../render/index.js';
+import { escapeAttr, renderDocument, type BoardBox } from '../render/index.js';
 import { loadDoc } from '../doc/io.js';
 import { applyProjectPresets, findProjectRoot, projectFontRegistry } from '../doc/project.js';
 import { isGenericFamily, planFonts, splitFontStack } from '../doc/fonts.js';
@@ -16,27 +16,118 @@ import { tmpdir } from 'node:os';
  * 浏览器探测：PTR_BROWSER 环境变量 → 系统 chrome → playwright 浏览器缓存。
  */
 
-export function findBrowser(): string | null {
-  const env = process.env['PTR_BROWSER'];
-  if (env && existsSync(env)) return env;
-  const candidates = [
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
+export interface BrowserProbeOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  exists?: (p: string) => boolean;
+  readdir?: (p: string) => string[];
+}
+
+/** Playwright 缓存目录内各平台浏览器相对路径 */
+const PW_REL_PATHS: Record<'linux' | 'darwin' | 'win32', string[]> = {
+  linux: ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-headless-shell-linux64/chrome-headless-shell'],
+  darwin: [
+    'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+    'chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium',
+    'chrome-headless-shell-mac-arm64/chrome-headless-shell',
+    'chrome-headless-shell-mac-x64/chrome-headless-shell',
+  ],
+  win32: ['chrome-win/chrome.exe', 'chrome-win64/chrome.exe', 'chrome-headless-shell-win64/chrome-headless-shell.exe'],
+};
+
+/**
+ * 浏览器探测（支持 Linux / macOS / Windows）：
+ * PTR_BROWSER → 常见系统浏览器安装位置 → PATH → Playwright 浏览器缓存（按版本号数字倒序，1234 > 999）。
+ */
+export function findBrowser(opts: BrowserProbeOptions = {}): string | null {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const exists = opts.exists ?? existsSync;
+  const readdir = opts.readdir ?? ((dir: string): string[] => readdirSync(dir));
+
+  const explicit = env['PTR_BROWSER'];
+  if (explicit && exists(explicit)) return explicit;
+
+  const systemCandidates: string[] = [];
+  if (platform === 'darwin') {
+    for (const base of ['/Applications', join(home, 'Applications')]) {
+      systemCandidates.push(
+        join(base, 'Google Chrome.app/Contents/MacOS/Google Chrome'),
+        join(base, 'Chromium.app/Contents/MacOS/Chromium'),
+        join(base, 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+      );
+    }
+  } else if (platform === 'win32') {
+    const bases = [env['PROGRAMFILES'], env['PROGRAMFILES(X86)'], env['LOCALAPPDATA']].filter(
+      (v): v is string => typeof v === 'string' && v !== '',
+    );
+    for (const base of bases) {
+      systemCandidates.push(
+        join(base, 'Google/Chrome/Application/chrome.exe'),
+        join(base, 'Chromium/Application/chrome.exe'),
+        join(base, 'Microsoft/Edge/Application/msedge.exe'),
+      );
+    }
+  } else {
+    systemCandidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+      '/usr/bin/microsoft-edge',
+    );
   }
-  const cacheDir = join(homedir(), '.cache', 'ms-playwright');
-  if (existsSync(cacheDir)) {
-    const dirs = readdirSync(cacheDir)
-      .filter((d) => d.startsWith('chromium-'))
-      .sort((a, b) => b.localeCompare(a)); // 版本号大者优先（取最新）
+  for (const c of systemCandidates) {
+    if (exists(c)) return c;
+  }
+
+  // PATH 兜底：常见可执行名（win32 加 .exe）
+  const names = platform === 'win32'
+    ? ['chrome.exe', 'msedge.exe', 'chromium.exe']
+    : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+  for (const dir of (env['PATH'] ?? '').split(delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const p = join(dir, name);
+      if (exists(p)) return p;
+    }
+  }
+
+  // Playwright 缓存
+  const cacheDirs: string[] = [];
+  if (env['PLAYWRIGHT_BROWSERS_PATH'] !== undefined && env['PLAYWRIGHT_BROWSERS_PATH'] !== '' && env['PLAYWRIGHT_BROWSERS_PATH'] !== '0') {
+    cacheDirs.push(env['PLAYWRIGHT_BROWSERS_PATH']);
+  }
+  if (platform === 'darwin') cacheDirs.push(join(home, 'Library', 'Caches', 'ms-playwright'));
+  else if (platform === 'win32') cacheDirs.push(join(env['LOCALAPPDATA'] ?? join(home, 'AppData', 'Local'), 'ms-playwright'));
+  else cacheDirs.push(join(home, '.cache', 'ms-playwright'));
+
+  const kind = platform === 'darwin' ? 'darwin' : platform === 'win32' ? 'win32' : 'linux';
+  const relPaths = PW_REL_PATHS[kind];
+  for (const cacheDir of cacheDirs) {
+    if (!exists(cacheDir)) continue;
+    let entries: string[];
+    try {
+      entries = readdir(cacheDir);
+    } catch {
+      continue;
+    }
+    const dirs = entries
+      .filter((d) => /^chromium(?:_headless_shell)?-\d+$/.test(d))
+      .sort((a, b) => {
+        const na = Number(a.slice(a.lastIndexOf('-') + 1));
+        const nb = Number(b.slice(b.lastIndexOf('-') + 1));
+        // headless shell 排同号完整 chromium 之后；版本号数字大者优先
+        const sa = a.startsWith('chromium-') ? 1 : 0;
+        const sb = b.startsWith('chromium-') ? 1 : 0;
+        return nb - na || sb - sa;
+      });
     for (const d of dirs) {
-      for (const rel of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-headless-shell-linux64/chrome-headless-shell']) {
+      for (const rel of relPaths) {
         const p = join(cacheDir, d, rel);
-        if (existsSync(p)) return p;
+        if (exists(p)) return p;
       }
     }
   }
@@ -138,7 +229,7 @@ export function selectBoard(boards: readonly BoardBox[], query: string): BoardBo
 export async function screenshotPen(penPath: string, outPng: string, opts: ShotOptions = {}): Promise<ShotResult> {
   const browserPath = findBrowser();
   if (!browserPath) {
-    throw new Error('未找到可用浏览器：安装 Chromium/Chrome，或设置 PTR_BROWSER 指向可执行文件');
+    throw new Error('未找到可用浏览器：运行 npx playwright install chromium 安装，或安装 Chrome/Chromium，或设置 PTR_BROWSER 指向可执行文件');
   }
   const loaded = loadDoc(penPath);
   // 项目预设与字体：截图必须与查看器看到的一致（字体走 file://，不需要起 HTTP 服务）
@@ -161,7 +252,11 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
   // 只有「显式存了尺寸」的画板才能在开浏览器前判定为 0；自动尺寸的板子要进去量了才知道
   const tmpDir = mkdtempSync(join(tmpdir(), 'paintress-shot-'));
   const htmlPath = join(tmpDir, 'page.html');
-  writeFileSync(htmlPath, rendered.html, 'utf8');
+  // 临时 HTML 在系统 tmp 下：注入 <base> 指向设计稿所在目录，否则相对路径图片会解析到 tmp 而静默丢失
+  const docDir = dirname(resolve(penPath));
+  const baseHref = pathToFileURL(docDir.endsWith(sep) ? docDir : docDir + sep).href;
+  const htmlWithBase = rendered.html.replace('<head>', `<head>\n<base href="${escapeAttr(baseHref)}">`);
+  writeFileSync(htmlPath, htmlWithBase, 'utf8');
   let clip: { x: number; y: number; width: number; height: number };
   let measuredBoard: BoardBox | undefined;
   let usedScale: number = DEFAULT_SHOT_SCALE;
@@ -181,6 +276,8 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
       args: [
         '--no-sandbox',
         '--disable-dev-shm-usage',
+        // 渲染页本身零脚本（S1）；放开本地文件读取，让跨目录 <base> 解析出的相对图片填充能加载
+        '--allow-file-access-from-files',
         `--disk-cache-dir=${cacheDir}`,
         '--disk-cache-size=67108864',
       ],
@@ -214,6 +311,8 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
         return { status: document.fonts.status, checked: families, missing };
       })()`;
       fontsReport = (await page.evaluate(fontsScript)) as { status: string; checked: string[]; missing: string[] };
+      // CSS 背景图与 <img> 会阻塞 window load：有界等待让相对路径图片真正画出来（超时最多 3s）
+      await page.waitForLoadState('load', { timeout: 3000 }).catch(() => {});
       await page.waitForTimeout(opts.settleMs ?? 120);
       // 用字符串表达式：src 侧没有 DOM 类型库，也不需要为测量引入一份
       const measuredScript = `(() => {
@@ -310,6 +409,8 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
         });
         try {
           await fitted.goto(`file://${htmlPath}`, { waitUntil: 'domcontentloaded' });
+          await fitted.evaluate(fontsScript);
+          await fitted.waitForLoadState('load', { timeout: 3000 }).catch(() => {});
           await fitted.waitForTimeout(opts.settleMs ?? 120);
           await fitted.screenshot({ path: outPng, clip });
         } finally {

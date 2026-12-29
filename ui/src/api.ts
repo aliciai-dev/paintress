@@ -99,6 +99,42 @@ export function exportUrl(project: string, file: string, board: string, scale: n
   return `/api/export?${qs.toString()}`;
 }
 
+/**
+ * 取导出 PNG（先 fetch 再触发下载）：服务端返回 4xx/5xx 时抛错给横幅，
+ * 不让顶层页面导航到 JSON 错误页（也不新增浏览历史）。
+ */
+export async function fetchExportPng(
+  project: string,
+  file: string,
+  board: string,
+  scale: number,
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(exportUrl(project, file, board, scale));
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let message = text.slice(0, 200);
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (typeof parsed.error === 'string' && parsed.error !== '') message = parsed.error;
+    } catch {
+      /* 非 JSON 错误体：用截断原文 */
+    }
+    throw new Error(message || `HTTP ${res.status}`);
+  }
+  const cd = res.headers.get('content-disposition') ?? '';
+  const utf8Name = /filename\*=UTF-8''([^;]+)/i.exec(cd)?.[1];
+  const plainName = /filename="?([^";]+)"?/i.exec(cd)?.[1];
+  let filename = plainName ?? 'paintress-export.png';
+  if (utf8Name !== undefined) {
+    try {
+      filename = decodeURIComponent(utf8Name);
+    } catch {
+      /* 编码异常就用 ascii 回落名 */
+    }
+  }
+  return { blob: await res.blob(), filename };
+}
+
 /** SSE 地址：文件变更推送 */
 export function eventsUrl(project: string, file: string): string {
   return `/events?project=${encodeURIComponent(project)}&path=${encodeURIComponent(file)}`;

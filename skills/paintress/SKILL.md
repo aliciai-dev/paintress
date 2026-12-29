@@ -57,8 +57,8 @@ That is the whole step: idempotent, returns at once, opens the window itself. Th
 
 - **Ring / arc / pie are one `ellipse`, not a pile of dots.** `innerRadius` 0 solid → 1 zero thickness, `startAngle` 0° at 3 o'clock counter-clockwise, `sweepAngle` ±360. Donut = `innerRadius: 0.8`, gauge = `sweepAngle: 270`.
 - **A colour wheel = `innerRadius` + `gradientType: "angular"`** (conic: `rotation: 0` starts at 3 o'clock, sweeps clockwise). Ring, arc and gradient combine.
-- **Still degrades:** `path` paints one solid colour (a gradient there leaves a black shape on the page background); a rounded `polygon` drops its corners under a gradient.
-- **Ring / polygon stroke** renders only centre-aligned, single colour, uniform width — anything else draws no stroke.
+- **`path` and rounded polygons** support solid, gradient and image fills. Text without `textGrowth` ignores `width` / `height`.
+- **SVG shape stroke** (arc, polygon, `path`) draws only centre-aligned, single colour, uniform width — other forms warn and draw no stroke.
 - **`render` / `screenshot` warnings list every degradation**; `validate` is structural and misses them.
 
 ## Working rules

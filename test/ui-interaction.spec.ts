@@ -21,9 +21,11 @@ const canRun = browserPath !== null && existsSync(uiDist);
 const browserDescribe = canRun ? describe : describe.skip;
 
 const PROJECT = 'ui-test';
+const PROJECT_B = 'ui-test-b';
 
 let home: string;
 let dir: string;
+let dirB: string;
 let daemon: DaemonHandle;
 let browser: Browser | undefined;
 
@@ -79,9 +81,25 @@ beforeAll(async () => {
       ],
     }),
   );
+  // 跨文件标记定位目标：独有的节点 id
+  writeFileSync(
+    join(dir, 'mark-target.ptr'),
+    JSON.stringify({
+      version: '2.22',
+      children: [{
+        type: 'frame', id: 'mt-board', name: 'MarkTarget', x: 0, y: 0, width: 300, height: 200, fill: '#FFFFFF',
+        children: [{ type: 'text', id: 'mt-node', content: 'MarkTargetLabel', x: 20, y: 20, fontSize: 16 }],
+      }],
+    }),
+  );
+  // 第二个项目：跨项目状态/写入隔离回归用（同名 token 不同值）
+  dirB = mkdtempSync(join(tmpdir(), 'paintress-ui-proj-b-'));
+  copyFileSync(join(import.meta.dirname, 'fixtures/basic.pen'), join(dirB, 'b.ptr'));
   daemon = await startDaemon({ port: 0, idleTimeoutMs: 10 * 60_000, idleCheckMs: 5_000, quiet: true });
   await sendRequest({ kind: 'watch', project: PROJECT, dir });
+  await sendRequest({ kind: 'watch', project: PROJECT_B, dir: dirB });
   setPreset(dir, { key: 'color-brand', type: 'color', value: '#3B82F6', name: '主色' });
+  setPreset(dirB, { key: 'color-brand', type: 'color', value: '#111111', name: '主色B' });
   writeFileSync(
     join(dir, COMPONENTS_FILE),
     JSON.stringify(
@@ -109,6 +127,7 @@ afterAll(async () => {
   if (daemon !== undefined) await daemon.close();
   if (home !== undefined) rmSync(home, { recursive: true, force: true });
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  if (dirB !== undefined) rmSync(dirB, { recursive: true, force: true });
   delete process.env['PAINTRESS_HOME'];
 });
 
@@ -194,7 +213,7 @@ browserDescribe('查看器交互（真实浏览器）', () => {
     } finally {
       await page.close();
     }
-  });
+  }, 30_000);
 
   it('属性面板：点节点出只读字段，点空白收起', async () => {
     const page = await openViewer();
@@ -603,4 +622,160 @@ browserDescribe('查看器交互（真实浏览器）', () => {
       await page.close();
     }
   }, 15_000);
+
+  it('切项目收起并清空预设面板；旧项目的慢响应不会覆盖新项目状态（P0-1）', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' });
+    try {
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=design.ptr`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.rail-btn[title="预设"]');
+      await page.locator('.rail-btn[title="预设"]').click();
+      await page.waitForSelector('.preset-panel');
+      await page.waitForFunction(
+        () => Array.from((globalThis as any).document.querySelectorAll('.preset-name')).some((el: any) => el.getAttribute('title') === 'color-brand'),
+      );
+
+      // 切到 B：面板立即收起，A 的 token 输入框不会留面板里让人点进 B
+      await page.locator('button.item', { hasText: PROJECT_B }).first().click();
+      await page.waitForSelector('.preset-panel', { state: 'detached' });
+
+      // 在 B 里打开文件后再看预设面板：应该是 B 的 #111111，而不是 A 的 #3B82F6
+      await page.locator('.section.files button.item', { hasText: 'b.ptr' }).first().click();
+      await page.waitForSelector('.rail-btn[title="预设"]');
+      await page.locator('.rail-btn[title="预设"]').click();
+      await page.waitForSelector('.preset-panel');
+      await page.waitForFunction(() => {
+        const input = (globalThis as any).document.querySelector('.preset-value');
+        return input !== null && String((input as any).value).toUpperCase() === '#111111';
+      });
+      expect(readFileSync(join(dirB, PRESET_FILE), 'utf8')).toContain('#111111');
+
+      // 慢响应竞态：拦 A 的 files 延迟 1s 返回，立刻切回 B，1.3s 后列表仍属于 B
+      let delayed = false;
+      await page.route(`**/api/projects/${encodeURIComponent(PROJECT)}/files`, async (route) => {
+        delayed = true;
+        await new Promise((r) => setTimeout(r, 1000));
+        await route.continue();
+      });
+      await page.locator('button.item', { hasText: PROJECT }).first().click();
+      await new Promise((r) => setTimeout(r, 120));
+      await page.locator('button.item', { hasText: PROJECT_B }).first().click();
+      await new Promise((r) => setTimeout(r, 1300));
+      expect(delayed).toBe(true);
+      const shownFiles = await page.$$eval('.section.files .item .item-name', (els) => els.map((el) => el.textContent));
+      expect(shownFiles).toContain('b.ptr');
+      expect(shownFiles).not.toContain('design.ptr');
+    } finally {
+      await page.close();
+    }
+  }, 25_000);
+
+  it('按钮 Space 可原生激活；弹窗 Escape 只关弹窗，不连带关笔记抽屉（P1）', async () => {
+    const page = await openViewer();
+    try {
+      // 打开笔记抽屉
+      await page.locator('.notes-toggle').click();
+      await page.waitForSelector('.notes-panel');
+
+      // 聚焦快速切换按钮，用 Space 激活：之前全局 Space 处理 preventDefault 会吞掉按钮激活
+      await page.locator('.qs-trigger').focus();
+      await page.keyboard.press('Space');
+      await page.waitForSelector('.quick-switch-modal');
+
+      // 按 Escape：关快速切换，笔记抽屉保持打开
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.quick-switch-modal', { state: 'detached' });
+      expect(await page.locator('.notes-panel').count()).toBe(1);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
+
+  it('跨文件点标记：切到目标文件后自动选中节点（P1）', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    await sendRequest({ kind: 'clear-marks', project: PROJECT });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    try {
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=mark-target.ptr`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.notes-toggle, .boardbar, .toolbar');
+      const frame = page.frameLocator('.preview');
+      await frame.locator('[data-node-id="mt-node"]').waitFor({ state: 'attached' });
+      await settle();
+      await frame.locator('[data-node-id="mt-node"]').click({ position: { x: 5, y: 5 } });
+      // 标记进侧栏
+      await page.waitForSelector('.marks .item');
+
+      // 切到另一份文件
+      await page.locator('.section.files button.item', { hasText: 'design.ptr' }).first().click();
+      await page.waitForFunction(() => (globalThis as any).location.search.includes('file=design.ptr'));
+      expect(await frame.locator('[data-node-id="mt-node"]').count()).toBe(0);
+
+      // 点击跨文件的标记：应自动切回 mark-target.ptr 并选中 mt-node，无需点第二次
+      await page.locator('.marks .item').first().click();
+      const targetEl = frame.locator('[data-node-id="mt-node"]');
+      await targetEl.waitFor({ state: 'attached', timeout: 10_000 });
+      const deadline = Date.now() + 10_000;
+      let selected = false;
+      while (Date.now() < deadline && !selected) {
+        selected = (await targetEl.getAttribute('data-ptr-selected')) !== null;
+        if (!selected) await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(selected).toBe(true);
+      expect(page.url()).toContain('file=mark-target.ptr');
+    } finally {
+      await page.close();
+    }
+  }, 25_000);
+
+  it('导出失败只出错误横幅，不导航离开查看器（P1）', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    try {
+      await page.route('**/api/export*', (route) =>
+        route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ ok: false, error: '模拟导出失败' }) }),
+      );
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=boards.ptr`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.boardbar');
+      await page.locator('.boardbar .board').nth(1).click();
+      await page.waitForSelector('.boardbar-export');
+      const urlBefore = page.url();
+      const historyBefore = await page.evaluate(() => (globalThis as any).history.length as number);
+      await page.locator('.boardbar-export button').click();
+      await page.waitForFunction(() => ((globalThis as any).document.querySelector('.error')?.textContent ?? '').includes('模拟导出失败'));
+      expect(page.url()).toBe(urlBefore);
+      expect(page.url()).not.toContain('/api/export');
+      expect(await page.evaluate(() => (globalThis as any).history.length as number)).toBe(historyBefore);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
+
+  it('SSE 断开时给出重连提示，恢复连接后自动消失（P1）', async () => {
+    if (browser === undefined) throw new Error('浏览器未就绪');
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' });
+    try {
+      await page.route('**/events**', (route) => route.abort());
+      await page.goto(`http://127.0.0.1:${daemon.port}/${PROJECT}?file=design.ptr`, { waitUntil: 'domcontentloaded' });
+      // EventSource 第一次失败会触发 onerror → 重连横幅出现
+      await page.waitForFunction(
+        () => Array.from((globalThis as any).document.querySelectorAll('[role="status"]')).some((el: any) => String(el.textContent).includes('重连')),
+        undefined,
+        { timeout: 10_000 },
+      );
+      await page.unroute('**/events**');
+      // EventSource 自动重连（约 3s）→ onopen 撤掉横幅并补同步
+      const deadline = Date.now() + 15_000;
+      let cleared = false;
+      while (Date.now() < deadline && !cleared) {
+        cleared = await page.evaluate(() => {
+          const nodes = Array.from((globalThis as any).document.querySelectorAll('[role="status"]'));
+          return !nodes.some((el: any) => String(el.textContent).includes('重连'));
+        });
+        if (!cleared) await new Promise((r) => setTimeout(r, 200));
+      }
+      expect(cleared).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 35_000);
 });

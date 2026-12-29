@@ -278,6 +278,16 @@ function isTrustedWrite(req: import('node:http').IncomingMessage): boolean {
 }
 
 /**
+ * 浏览器是否还开着：以活跃的浏览器 SSE 连接为准。
+ * 旧判据要求「SSE 在 且 30s 内有过 HTTP」，而前端 60s 才轮询一次——结果每周期有一半时间被误判成没浏览器；
+ * 后台标签页被浏览器冻结定时器时还会触发 daemon 在页面底下自退。
+ * SSE 是常驻连接（服务端每 20s 保活写帧），标签页关掉或网络断开都会触发 close 移除。
+ */
+export function isBrowserActive(browserSseConnections: number): boolean {
+  return browserSseConnections > 0;
+}
+
+/**
  * 属性面板用的变量表：项目预设打底、文档本地同名优先。
  * themed 列表取第一个可显示的值（面板只做展示，不替人挑主题）。
  */
@@ -396,8 +406,6 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
   let closing = false;
   /** 进行中的关停 Promise：close() 必须等它，不能立刻返回 */
   let closingPromise: Promise<void> | null = null;
-  /** 最近一次 HTTP 活动：用来判定「浏览器还在不在」而不单靠 SSE 关闭事件 */
-  let lastHttpAt = Date.now();
 
   /**
    * 注册表订阅者（浏览器开着的查看器窗口）。
@@ -775,7 +783,6 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
   const uiDist = findUiDist();
 
   const handleHttp = async (req: IncomingMessage, res: NodeServerResponse): Promise<void> => {
-    lastHttpAt = Date.now();
     const url = new URL(req.url ?? '/', 'http://localhost');
     const segments = url.pathname.split('/').filter((s) => s !== '');
 
@@ -970,7 +977,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
             return;
           }
           if (findBrowser() === null) {
-            sendJson(501, { ok: false, error: '本机没有 Chromium/Chrome，无法导出 PNG（可用 PTR_BROWSER 指定）' });
+            sendJson(501, { ok: false, error: '本机没有 Chromium/Chrome，无法导出 PNG（运行 npx playwright-core install chromium 安装，或用 PTR_BROWSER 指定）' });
             return;
           }
           const tmpPng = join(tmpdir(), `paintress-export-${randomUUID()}.png`);
@@ -1582,8 +1589,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
     const now = Date.now();
     const projects = registry.all().length;
     const agents = agentCount();
-    // 浏览器还“在”的判据：SSE 连接或最近有过 HTTP 请求（标签页冻结/网络断开都会让两者同时失效）
-    const browsing = browserCount() > 0 && now - lastHttpAt < 30_000;
+    // 浏览器还“在”的判据：活跃浏览器 SSE 连接（不看 HTTP 轮询间隔，避免后台标签页 60s 轮询被误判）
+    const browsing = isBrowserActive(browserCount());
 
     let threshold: number;
     if (agents > 0) {
