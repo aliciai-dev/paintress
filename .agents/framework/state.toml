@@ -1,7 +1,7 @@
 version = 1
-tool = "0.12.2"
+tool = "1.4.0"
 created = "2026-11-10T02:16:33+08:00"
-updated = "2026-11-10T02:16:33+08:00"
+updated = "2026-12-06T00:31:51+08:00"
 profile = "core"
 modules = []
 roots = []
@@ -15,11 +15,19 @@ template = "memory-readme"
 path = ".agents/README.md"
 sha256 = "8d094edcd4da361db83cdcaef7dbaf16671e11a3bd3190175794446ff778c423"
 template = "signpost"
+template_sha256 = "8d094edcd4da361db83cdcaef7dbaf16671e11a3bd3190175794446ff778c423"
 
 [[managed]]
 path = ".agents/framework/.gitignore"
 sha256 = "662701cb1683be0bb8a5648e949f77d846e3e3ea560a7609ec3a0ebb8ad8f07b"
 template = "state-gitignore"
+template_sha256 = "662701cb1683be0bb8a5648e949f77d846e3e3ea560a7609ec3a0ebb8ad8f07b"
+
+[[managed]]
+path = ".agents/uat/README.md"
+sha256 = "117076cbf42972f50970e8b1aef8ba2fcb6cd3146917e4db7de104ed45199ccf"
+template = "uat-readme"
+template_sha256 = "117076cbf42972f50970e8b1aef8ba2fcb6cd3146917e4db7de104ed45199ccf"
 
 [[migrations]]
 at = "2026-11-10T02:16:33+08:00"
