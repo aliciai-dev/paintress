@@ -113,10 +113,13 @@ export function fetchMarks(project: string): Promise<MarksResponse> {
   return getJson<MarksResponse>(`/api/marks?project=${encodeURIComponent(project)}`);
 }
 
+/** 破坏性写接口：daemon 要求自定义头 `x-paintress: 1`（跨站请求会触发预检，daemon 不应答预检） */
+const WRITE_HEADERS = { 'x-paintress': '1' };
+
 export async function addMark(input: MarkInput): Promise<Mark> {
   const res = await fetch('/api/marks', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...WRITE_HEADERS },
     body: JSON.stringify(input),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -126,14 +129,29 @@ export async function addMark(input: MarkInput): Promise<Mark> {
 }
 
 export async function clearMarks(project: string): Promise<number> {
-  const res = await fetch(`/api/marks?project=${encodeURIComponent(project)}`, { method: 'DELETE' });
+  const res = await fetch(`/api/marks?project=${encodeURIComponent(project)}`, {
+    method: 'DELETE',
+    headers: WRITE_HEADERS,
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const body = (await res.json()) as { ok: boolean; cleared: number };
   return body.cleared;
 }
 
-/** 破坏性写接口：daemon 要求自定义头 `x-paintress: 1`（跨站请求会触发预检，daemon 不应答预检） */
-const WRITE_HEADERS = { 'x-paintress': '1' };
+/** 父页面字体探针的结果回写（daemon 供 paintress_font list 读取） */
+export async function postFontReport(
+  project: string,
+  file: string,
+  checked: string[],
+  missing: string[],
+): Promise<void> {
+  const q = new URLSearchParams({ project, path: file });
+  await fetch(`/api/fonts?${q.toString()}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...WRITE_HEADERS },
+    body: JSON.stringify({ project, path: file, checked, missing }),
+  });
+}
 
 export async function unwatchProject(name: string): Promise<boolean> {
   const res = await fetch(`/api/projects/${encodeURIComponent(name)}`, { method: 'DELETE', headers: WRITE_HEADERS });

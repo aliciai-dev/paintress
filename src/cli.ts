@@ -527,6 +527,7 @@ export async function main(argv: string[]): Promise<number> {
           action: 'seed',
           ...(a1 !== undefined ? { path: a1 } : {}),
           ...(flags['apply'] === true ? { apply: true } : {}),
+          ...(flags['force'] === true ? { force: true } : {}),
         });
       } else if (action === 'set-group') {
         if (!a1 || !a2 || !positionals[3] || !positionals[4]) {

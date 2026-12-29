@@ -32,6 +32,8 @@ The agent does the reading and writing, through MCP tools or the CLI. The browse
 
 New files are `.ptr` — paintress's own flavor of the same JSON design document. Existing `.pen` files open, edit and render unchanged; only the extension differs.
 
+**The first write reformats the whole file.** Saving re-serialises the document from its parsed form: keys are re-ordered to the schema's order, indentation is normalised to two spaces, and `x-paintress.updated_at` changes. A file that was hand-formatted or written by another tool will therefore show a whole-file diff on the first edit and an incremental diff after that.
+
 Two project-level files keep a project consistent. They live at the **registered project root** — the directory you watch, not the folder of an individual design file — and they belong in version control next to the designs. `paintress_project` (and the viewer's `designSystem` block) returns their exact paths and reports any nested duplicate that would split the design system:
 
 | File | Holds |
@@ -72,7 +74,7 @@ paintress new <file> [--name n] [--width n] [--height n] [--fill c]
 paintress info <file>                                      document summary (static board x/y/w/h; auto may be 0)
 paintress convert <file.pen> [out.ptr] [--force]          convert .pen to .ptr (source untouched)
 paintress query <file> [--type t] [--name n|--regex]    find nodes
-paintress get <file> <id> [--depth n]                   read a subtree (root = document when unused)
+paintress get <file> <id> [--depth n]                   read a subtree (root always = the document root)
 paintress update <file> <id> '<patch-json>'             shallow-merge attributes
 paintress insert <file> <parent> '<node-json>'          insert a child node
 paintress delete <file> <id>                            remove a node
@@ -113,7 +115,7 @@ paintress watch demo ./demo
 
 `paintress web` is idempotent and returns immediately: if a viewer is already running it prints that process's `pid` / `port` / `http`, otherwise it starts one and opens the viewer window on it. Either way the command is safe to run before every drawing session — there is never a second instance, and the window is opened by the program, in the desktop browser (`--foreground` keeps the process attached to your shell when you want its log; `paintress stop` is how you replace a running viewer, e.g. on another port). Under WSL the window lands in the Windows browser, never in a browser inside the distro.
 
-The port is not a constant you should memorize: it is **chosen at startup and reported back**. The default is `6033`; if that port is unusable the viewer walks `6033 → 6133 → 6233` on `127.0.0.1`, and if none of them can be reached from the host it re-binds the same three ports on `0.0.0.0` (six candidates, first usable one wins, otherwise it fails with the full attempt table). Under WSL this matters: Windows can reserve a port for Hyper-V, in which case `localhost` forwarding is never created and the human's browser sees "connection refused" while everything inside the distro works — the fallback then hands you `http://<wsl-ip>:6033/` instead. The `http` / `access.url` field is authoritative: print it, do not rebuild it. `--port` pins one port and never jumps (a busy port is an error), `--bind loopback|all` pins the interface.
+The port is not a constant you should memorize: it is **chosen at startup and reported back**. The default is `6033`; if that port is unusable the viewer walks `6033 → 6133 → 6233` on `127.0.0.1`. Under WSL, if none of them can be reached from the host, it retries the same three ports bound to the **WSL network interface address** (`access.bind: "host"`, six candidates in total, first usable one wins, otherwise it fails with the full attempt table) — never `0.0.0.0` on its own. Under WSL this matters: Windows can reserve a port for Hyper-V, in which case `localhost` forwarding is never created and the human's browser sees "connection refused" while everything inside the distro works — the fallback then hands you `http://<wsl-ip>:6033/` instead. The `http` / `access.url` field is authoritative: print it, do not rebuild it. `--port` pins one port and never jumps (a busy port is an error), `--bind loopback|all` pins the interface; `--bind all` binds `0.0.0.0` and is the only way to expose the viewer to the LAN (it has no authentication).
 
 Agents get the same guarantee from the MCP side: `paintress_viewer` ensures the viewer and registers the current project, and the MCP server re-checks it before every write, so the viewer is up before the first edit instead of after someone asks. Its result carries the same `url` / `access` block, so an agent that started the viewer on a fallback port tells the human the address that actually works.
 
@@ -140,7 +142,7 @@ One source of truth per project, so a change lands everywhere instead of on one 
 - **Components** live in `__components.ptr`; the agent copies one in, so a design is not rebuilt from scratch.
 - **Fonts** are registered per family with a source (`web` CSS URL, a project `css`/`file`, a `system` font, or `bundle` for app-only fonts) and, when the source cannot be verified, a design-time `preview`. Every read reports which families loaded and which fell back.
 
-`paintress_preset seed` (dry-run by default) fills a coherent starter scale — 27 tokens, 6 preset groups and the two web fonts. `audit` finds drift, `establish` proposes tokens from repeated values, and `adjust` shows the blast radius before changing anything.
+`paintress_preset seed` (dry-run by default) fills a coherent starter scale — 27 tokens, 6 preset groups and the two web fonts. `audit` finds drift, `establish` proposes tokens from repeated values, and `adjust` shows the blast radius before changing anything. A corrupted `__preset.ptr` no longer blocks design reads and writes (they degrade to no presets with a warning); rebuild it with `paintress preset seed <dir> --apply --force`, which first renames the broken file to `__preset.ptr.bak-<timestamp>`.
 
 A write replies with `changed` only — the token list it touched. Pass `verbose: true` (MCP) or `--verbose` (CLI) when you really need the full list back; otherwise `list` is the call for that.
 

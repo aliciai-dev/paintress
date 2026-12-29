@@ -406,3 +406,53 @@ describe('填充与描边的兼容细节', () => {
     expect(r.warnings.some((w) => w.includes('占位框'))).toBe(false);
   });
 });
+
+describe('渲染页注入面（S1）', () => {
+  it('恶意图标名不会越界读文件，也不会把内容内联进页面', () => {
+    const r = renderDocument({
+      version: '2.22',
+      children: [{ type: 'icon', id: 'i', icon: '../../../../../../../../../../tmp/evil', width: 24, height: 24 }],
+    } as never);
+    expect(r.html).not.toContain('<script');
+    expect(r.warnings.some((w) => w.includes('图标名不合法'))).toBe(true);
+  });
+
+  it('正常图标名照常渲染', () => {
+    const r = renderDocument({
+      version: '2.22',
+      children: [{ type: 'icon', id: 'i', icon: 'arrow-up', width: 24, height: 24 }],
+    } as never);
+    expect(r.html).toContain('<svg');
+    expect(r.warnings).toEqual([]);
+  });
+
+  it('字体 family / 默认栈里的 </style> 与 script 不会逃出 <style>', () => {
+    const r = renderDocument(
+      { version: '2.22', children: [{ type: 'frame', id: 'f', width: 10, height: 10 }] } as never,
+      {
+        fonts: {
+          links: [],
+          faces: [{ family: 'F</style><script>alert(2)</script>', src: 'local("Inter")' }],
+          previews: {},
+          defaultStack: 'x} body{background:red;}</style><script>alert(3)</script>',
+        },
+      },
+    );
+    expect(r.html).not.toContain('<script');
+    expect(r.html).not.toContain('</style><script');
+    expect(r.html).toContain('\\3c ');
+  });
+
+  it('字体外链是声明式 <link>，探针家族清单进 meta 而不是脚本', () => {
+    const r = renderDocument(
+      { version: '2.22', children: [{ type: 'text', id: 't', content: 'hi', fontFamily: 'Fancy Font' }] } as never,
+      {
+        fonts: { links: ['https://example.test/font.css'], faces: [], previews: {}, defaultStack: 'Inter, sans-serif' },
+        probeFonts: true,
+      },
+    );
+    expect(r.html).toContain('<link rel="stylesheet" href="https://example.test/font.css">');
+    expect(r.html).toContain('<meta name="paintress-fonts"');
+    expect(r.html).not.toContain('<script');
+  });
+});

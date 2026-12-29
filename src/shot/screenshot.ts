@@ -143,11 +143,14 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
   const loaded = loadDoc(penPath);
   // 项目预设与字体：截图必须与查看器看到的一致（字体走 file://，不需要起 HTTP 服务）
   const root = findProjectRoot(penPath) ?? dirname(resolve(penPath));
-  const { registry: fontRegistry } = projectFontRegistry(penPath);
+  const presetWarnings: string[] = [];
+  const { registry: fontRegistry } = projectFontRegistry(penPath, presetWarnings);
   const fontPlan = planFonts(fontRegistry, (source) =>
     source.target === undefined ? null : pathToFileURL(resolve(root, source.target)).href,
   );
-  const rendered = renderDocument(applyProjectPresets(loaded.doc, penPath).doc, { fonts: fontPlan });
+  const applied = applyProjectPresets(loaded.doc, penPath);
+  presetWarnings.push(...applied.warnings);
+  const rendered = renderDocument(applied.doc, { fonts: fontPlan });
   const probeFamilies = [
     ...new Set([
       ...Object.keys(fontRegistry.families),
@@ -164,6 +167,7 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
   let usedScale: number = DEFAULT_SHOT_SCALE;
   let fontsReport: { status: string; checked: string[]; missing: string[] } | undefined;
   const extraWarnings: string[] = [];
+  extraWarnings.push(...new Set(presetWarnings));
   // 字体分片只下一次：给 Chromium 一个持久磁盘缓存，而不是每次截图重建上下文重拉
   const cacheDir = join(process.env['PAINTRESS_HOME'] ?? join(homedir(), '.paintress'), 'chromium-cache');
   try {
@@ -192,13 +196,14 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
         },
         deviceScaleFactor: initial.scale,
       });
-      await page.goto(`file://${htmlPath}`);
+      // 渲染页不再执行脚本（S1）：字体用声明式 <link> 在 head 加载，goto 不等样式表（避免 CDN 慢时卡死），
+      // 就绪统一在下面按 document.fonts.ready + 3s 超时等待
+      await page.goto(`file://${htmlPath}`, { waitUntil: 'domcontentloaded' });
       // 字体先就绪（3s 超时）：网络字体没加载完就测量/截图会抖
       const fontsScript = `(async () => {
         const families = ${JSON.stringify(probeFamilies)};
         const wait = new Promise((r) => setTimeout(r, 3000));
-        if (window.__paintressFontsReady) await Promise.race([window.__paintressFontsReady, wait]);
-        else if (document.fonts && document.fonts.ready) await Promise.race([document.fonts.ready, wait]);
+        if (document.fonts && document.fonts.ready) await Promise.race([document.fonts.ready, wait]);
         if (!document.fonts) return { status: 'n/a', checked: families, missing: [] };
         const c = document.createElement('canvas').getContext('2d');
         const text = '漢字Abc123 光伴';
@@ -304,7 +309,7 @@ export async function screenshotPen(penPath: string, outPng: string, opts: ShotO
           deviceScaleFactor: plan.scale,
         });
         try {
-          await fitted.goto(`file://${htmlPath}`);
+          await fitted.goto(`file://${htmlPath}`, { waitUntil: 'domcontentloaded' });
           await fitted.waitForTimeout(opts.settleMs ?? 120);
           await fitted.screenshot({ path: outPng, clip });
         } finally {

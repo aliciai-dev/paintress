@@ -168,10 +168,10 @@ async function fetchFontReports(path: string): Promise<{ path: string; checked: 
 }
 
 /** 当前设计系统概览：token 计数、preset 组、字体、组件、字体缺口 */
-function designSystemFor(path: string, doc: PenDocument): Record<string, unknown> {
-  const presets = listPresets(path);
-  const groups = listPresetGroups(path).groups;
-  const fonts = projectFontRegistry(path).registry;
+function designSystemFor(path: string, doc: PenDocument, warnings: string[]): Record<string, unknown> {
+  const presets = listPresets(path, warnings);
+  const groups = listPresetGroups(path, warnings).groups;
+  const fonts = projectFontRegistry(path, warnings).registry;
   const compPath = componentsPathFor(path);
   const components = compPath === null ? [] : listComponents(compPath);
   const gaps = textFontGaps(doc, fonts);
@@ -192,8 +192,8 @@ function designSystemFor(path: string, doc: PenDocument): Record<string, unknown
 }
 
 /** 写完给 agent 的提示：等值 token、没写字体、未登记字体（最多 3 条，不阻断） */
-function collectHints(path: string, doc: PenDocument, ids: string[]): string[] {
-  const items = listPresets(path).items;
+function collectHints(path: string, doc: PenDocument, ids: string[], warnings?: string[]): string[] {
+  const items = listPresets(path, warnings).items;
   const colorByValue = new Map<string, string>();
   const numberByKind = new Map<string, string>();
   const familyByValue = new Map<string, string>();
@@ -202,7 +202,7 @@ function collectHints(path: string, doc: PenDocument, ids: string[]): string[] {
     else if (item.type === 'font') familyByValue.set(item.value, item.key);
     else numberByKind.set(`${item.type}:${item.value}`, item.key);
   }
-  const registry = projectFontRegistry(path).registry;
+  const registry = projectFontRegistry(path, warnings).registry;
   const hints: string[] = [];
   for (const id of [...new Set(ids)]) {
     const node = findNodeIn(doc.children, id);
@@ -251,31 +251,50 @@ async function write(
   const mark = (ids: string[]): void => {
     touched.push(...ids);
   };
+  const backupWarnings: string[] = [];
   // 读→改→写整段可重试：另一个进程插在中间时，闭包重新 loadDoc，改动落在最新那份上
-  const { loaded, result, validation } = retryOnFileChange(() => {
+  const { loaded, result, validation, presetWarnings } = retryOnFileChange(() => {
     touched.length = 0;
+    backupWarnings.length = 0;
+    const presetWarnings: string[] = [];
     const loaded = loadDoc(path);
     const result = fn(loaded.doc, mark);
     // 校验看「合并项目预设后」的文档，保存写回未合并的原文档：
     // 否则一次 update 就会把预设值烤进设计稿，人再调预设就不生效了。
-    const presetNames = projectPresetNames(path);
+    const presetNames = projectPresetNames(path, presetWarnings);
     const validation = validateDoc(loaded.doc, {
       knownVars: presetNames,
       presetVars: presetNames,
-      presetGroups: listPresetGroups(path).groups,
-      presetKinds: Object.fromEntries(listPresets(path).items.map((item) => [item.key, item.type])),
-      fontRegistry: projectFontRegistry(path).registry,
+      presetGroups: listPresetGroups(path, presetWarnings).groups,
+      presetKinds: Object.fromEntries(listPresets(path, presetWarnings).items.map((item) => [item.key, item.type])),
+      fontRegistry: projectFontRegistry(path, presetWarnings).registry,
     });
     if (!validation.ok) {
       throw new Error(
         `变更后结构校验失败，未落盘：\n${validation.errors.map((e) => `  ${e.path}: ${e.message}`).join('\n')}`,
       );
     }
-    saveDoc(path, loaded.doc, { expectedMtimeMs: loaded.mtimeMs, flavor: loaded.flavor });
-    return { loaded, result, validation };
+    saveDoc(path, loaded.doc, {
+      expectedMtimeMs: loaded.mtimeMs,
+      flavor: loaded.flavor,
+      warn: (message) => backupWarnings.push(message),
+    });
+    return { loaded, result, validation, presetWarnings };
   });
   notifyChanges(path, touched);
-  return { ok: true, result, warnings: validation.warnings, hints: collectHints(path, loaded.doc, touched) };
+  const hintWarnings: string[] = [];
+  const hints = collectHints(path, loaded.doc, touched, hintWarnings);
+  return {
+    ok: true,
+    result,
+    warnings: [...validation.warnings, ...presetIssues([...backupWarnings, ...presetWarnings, ...hintWarnings])],
+    hints,
+  };
+}
+
+/** 容错路径里收集到的字符串 warning → 统一的警告形状（去重） */
+function presetIssues(messages: readonly string[]): { level: 'warning'; path: string; message: string }[] {
+  return [...new Set(messages)].map((message) => ({ level: 'warning' as const, path: '<preset>', message }));
 }
 
 function countByType(children: unknown[]): Record<string, number> {
@@ -334,6 +353,8 @@ function newDoc(args: Record<string, unknown>): ToolOutput {
   mkdirSync(dirname(path), { recursive: true });
   saveDoc(path, doc, { flavor, createOnly: optBool(args, 'overwrite') !== true });
   const board = doc.children[0] as Record<string, unknown> | undefined;
+  const presetWarnings: string[] = [];
+  const designSystem = designSystemFor(path, doc, presetWarnings);
   return {
     ok: true,
     path,
@@ -341,8 +362,8 @@ function newDoc(args: Record<string, unknown>): ToolOutput {
     version: doc.version,
     boardId,
     canvas: { width: Number(board?.['width'] ?? 0), height: Number(board?.['height'] ?? 0) },
-    designSystem: designSystemFor(path, doc),
-    warnings: check.warnings,
+    designSystem,
+    warnings: [...check.warnings, ...presetIssues(presetWarnings)],
   };
 }
 
@@ -552,14 +573,16 @@ export const TOOLS: Record<string, ToolDef> = {
       const path = reqStr(a, 'path');
       return read(path, (ctx) => {
         // 与 renderDocument 共用预设铺设和 ref 展开；项目变量也先合并，否则 boards 会静默退成 0。
-        const resolved = resolveBoardBoxes(applyProjectPresets(ctx.doc, path).doc);
+        const applied = applyProjectPresets(ctx.doc, path);
+        const presetWarnings: string[] = [...applied.warnings];
+        const resolved = resolveBoardBoxes(applied.doc);
         return {
           flavor: ctx.flavor,
           version: ctx.doc.version,
           fileToken: ctx.doc.fileToken,
           variables: ctx.doc.variables ? Object.keys(ctx.doc.variables) : [],
           projectPresets: (() => {
-            const { path: presetPath, items } = listPresets(path);
+            const { path: presetPath, items } = listPresets(path, presetWarnings);
             return { path: presetPath, count: items.length };
           })(),
           // 静态声明盒：变量、ref、预设组已解析；无回退值的自动尺寸仍为 0，需浏览器测量。
@@ -567,9 +590,10 @@ export const TOOLS: Record<string, ToolDef> = {
           topLevel: ctx.doc.children.map((c) => ({ id: (c as Record<string, unknown>)['id'], name: (c as Record<string, unknown>)['name'], type: (c as Record<string, unknown>)['type'] })),
           nodeCount: Object.values(countByType(ctx.doc.children)).reduce((s, n) => s + n, 0),
           byType: countByType(ctx.doc.children),
-          designSystem: designSystemFor(path, ctx.doc),
+          designSystem: designSystemFor(path, ctx.doc, presetWarnings),
           warnings: [
             ...ctx.validation.warnings,
+            ...presetIssues(presetWarnings),
             ...resolved.warnings.map((message) => ({ level: 'warning' as const, path: '<boards>', message })),
           ],
         };
@@ -600,7 +624,7 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_get: {
-    description: 'Read one node subtree (depth 0 = the node only); id "root" = the document unless a real node owns that id.',
+    description: 'Read one node subtree (depth 0 = the node only); id "root" always = the document root (reserved id).',
     inputSchema: { path: z.string(), id: z.string(), depth: z.number().int().min(0).optional().describe('0 = this node only') },
     run: (a) =>
       read(reqStr(a, 'path'), (ctx) => {
@@ -611,7 +635,7 @@ export const TOOLS: Record<string, ToolDef> = {
         if (res !== null && typeof res === 'object' && !Array.isArray(res)) {
           const rec = res as Record<string, unknown>;
           if (rec['type'] === 'text' && (typeof rec['fontFamily'] !== 'string' || rec['fontFamily'].trim() === '')) {
-            const fonts = listPresets(filePath).items.filter((item) => item.type === 'font').map((item) => item.key);
+            const fonts = listPresets(filePath, []).items.filter((item) => item.type === 'font').map((item) => item.key);
             const suggest = fonts.length > 0 ? fonts.map((key) => `$${key}`).join(' / ') : '先 paintress_preset set 一个 font token';
             return { ...rec, hint: `这个 text 节点没有 fontFamily，正在用默认字体；补一个 ${suggest} 或 family` };
           }
@@ -633,7 +657,7 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 
   paintress_insert: {
-    description: 'Insert a child node; returns the new id.',
+    description: 'Insert a child node; returns { id, renamed } (descendant ids re-issued to stay unique).',
     inputSchema: {
       path: z.string(),
       parent: z.string().describe("parent id or 'root'"),
@@ -642,9 +666,9 @@ export const TOOLS: Record<string, ToolDef> = {
     },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
-        const newId = i(doc, reqStr(a, 'parent'), objArg(a, 'node'), optNum(a, 'index'));
-        mark([newId]);
-        return newId;
+        const inserted = i(doc, reqStr(a, 'parent'), objArg(a, 'node'), optNum(a, 'index'));
+        mark([inserted.id, ...inserted.renamed.map((r) => r.to)]);
+        return inserted;
       }),
   },
 
@@ -712,14 +736,16 @@ export const TOOLS: Record<string, ToolDef> = {
       const loaded = loadDoc(path);
       // 校验看的是「文档自己有什么变量」+「项目预设提供了哪些名字」：
       // 不能拿合并后的文档来校验，否则每个预设变量都会被误判成本地覆盖。
-      const presetNames = projectPresetNames(path);
-      return validateDoc(loaded.doc, {
+      const presetWarnings: string[] = [];
+      const presetNames = projectPresetNames(path, presetWarnings);
+      const result = validateDoc(loaded.doc, {
         knownVars: presetNames,
         presetVars: presetNames,
-        presetGroups: listPresetGroups(path).groups,
-        presetKinds: Object.fromEntries(listPresets(path).items.map((item) => [item.key, item.type])),
-        fontRegistry: projectFontRegistry(path).registry,
+        presetGroups: listPresetGroups(path, presetWarnings).groups,
+        presetKinds: Object.fromEntries(listPresets(path, presetWarnings).items.map((item) => [item.key, item.type])),
+        fontRegistry: projectFontRegistry(path, presetWarnings).registry,
       });
+      return { ...result, warnings: [...result.warnings, ...presetIssues(presetWarnings)] };
     },
   },
 
@@ -729,6 +755,7 @@ export const TOOLS: Record<string, ToolDef> = {
     inputSchema: {
       action: z.enum(['list', 'set', 'remove', 'seed', 'set-group', 'remove-group']),
       apply: z.boolean().optional().describe('seed: true writes'),
+      force: z.boolean().optional(),
       path: z.string().optional().describe('Design file or project dir'),
       tokens: z.array(z.record(z.unknown())).min(1).optional().describe('Batch set: [{key,type,value,name?}]'),
       key: z.string().optional().describe('Token key (single set/remove)'),
@@ -746,7 +773,7 @@ export const TOOLS: Record<string, ToolDef> = {
       const action = optStr(a, 'action') ?? 'list';
       const verbose = a['verbose'] === true;
       if (action === 'seed') {
-        const seeded = seedDesignSystem(from, { apply: a['apply'] === true });
+        const seeded = seedDesignSystem(from, { apply: a['apply'] === true, force: a['force'] === true });
         if (seeded.applied) {
           notifyPresetBlasts(from, [
             ...seeded.created.tokens.map((token) => ({ token })),
@@ -1011,7 +1038,8 @@ export const TOOLS: Record<string, ToolDef> = {
         const sourcePath = reqStr(a, 'path');
         const sourceId = reqStr(a, 'id');
         const loaded = loadDoc(sourcePath);
-        const expanded = expandRefs(applyProjectPresets(loaded.doc, sourcePath).doc, []);
+        const applied = applyProjectPresets(loaded.doc, sourcePath);
+        const expanded = expandRefs(applied.doc, []);
         const node = findNodeIn(expanded, sourceId);
         if (node === null) throw new Error(`节点不存在：${sourceId}（先 paintress_query 拿 id）`);
         const copy = structuredClone(node);
@@ -1025,9 +1053,15 @@ export const TOOLS: Record<string, ToolDef> = {
         const compPath = join(root, COMPONENTS_FILE);
         return write(compPath, (doc, mark) => {
           remapIds(copy, new Set(collectIds(doc.children)));
-          const newId = i(doc, optStr(a, 'parent') ?? 'root', copy, optNum(a, 'index'));
-          mark([newId]);
-          return { id: newId, name, componentPath: compPath, source: sourceId };
+          const inserted = i(doc, optStr(a, 'parent') ?? 'root', copy, optNum(a, 'index'));
+          mark([inserted.id]);
+          return {
+            id: inserted.id,
+            name,
+            componentPath: compPath,
+            source: sourceId,
+            ...(applied.warnings.length > 0 ? { warnings: applied.warnings } : {}),
+          };
         });
       }
 
@@ -1040,7 +1074,9 @@ export const TOOLS: Record<string, ToolDef> = {
 
       const warnings: string[] = [];
       // 先展开内部 ref：复制件要自包含，不能带走一个指向组件库的悬空引用
-      const expanded = expandRefs(applyProjectPresets(compLoaded.doc, compPath).doc, warnings);
+      const applied = applyProjectPresets(compLoaded.doc, compPath);
+      warnings.push(...applied.warnings);
+      const expanded = expandRefs(applied.doc, warnings);
       const node = findNodeIn(expanded, compId);
       if (node === null) throw new Error(`组件不存在：${compId}（先 paintress_component list 看有哪些）`);
       const copy = structuredClone(node);
@@ -1053,10 +1089,10 @@ export const TOOLS: Record<string, ToolDef> = {
 
       return write(target, (doc, mark) => {
         remapIds(copy, new Set(collectIds(doc.children)));
-        const newId = i(doc, optStr(a, 'parent') ?? 'root', copy, optNum(a, 'index'));
-        mark([newId]);
+        const inserted = i(doc, optStr(a, 'parent') ?? 'root', copy, optNum(a, 'index'));
+        mark([inserted.id]);
         return {
-          id: newId,
+          id: inserted.id,
           from: compId,
           componentPath: compPath,
           warnings,
@@ -1119,8 +1155,10 @@ export const TOOLS: Record<string, ToolDef> = {
       const out = reqStr(a, 'out');
       const path = reqStr(a, 'path');
       const loaded = loadDoc(path);
-      const merged = applyProjectPresets(loaded.doc, path).doc;
-      const { registry } = projectFontRegistry(path);
+      const applied = applyProjectPresets(loaded.doc, path);
+      const merged = applied.doc;
+      const presetWarnings: string[] = [...applied.warnings];
+      const { registry } = projectFontRegistry(path, presetWarnings);
       const root = findProjectRoot(path) ?? dirname(resolve(path));
       const embed = a['embedFonts'] === true;
       const plan = planFonts(
@@ -1148,7 +1186,7 @@ export const TOOLS: Record<string, ToolDef> = {
         r.warnings.push('css 来源的字体未内联（分片 CSS 的 url 无法安全重写）；导出件仍需能访问那些文件');
       }
       writeFileSync(out, r.html, 'utf8');
-      return { ok: true, out, canvas: r.canvas, warnings: r.warnings };
+      return { ok: true, out, canvas: r.canvas, warnings: [...presetWarnings, ...r.warnings] };
     },
   },
 

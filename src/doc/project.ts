@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, statSync, type Dirent } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { loadDoc, saveDoc, retryOnFileChange } from './io.js';
@@ -248,17 +248,66 @@ function presetItemsOf(doc: PenDocument): PresetItem[] {
   return items;
 }
 
-/** 读预设文件；不存在返回 null。结构错误直接抛出（带路径上下文） */
+/** 预设文件损坏时的统一描述（带文件名；不带「怎么办」——调用方按场景补） */
+export function presetDamaged(path: string, cause: unknown): string {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return `项目预设文件损坏（${path}）：${detail}`;
+}
+
+/** 预设文件损坏时的重建指引（预置命令/容错路径共用） */
+export const PRESET_REBUILD_HINT = '修复：paintress preset seed <dir> --apply --force（坏文件会先改名为 __preset.ptr.bak-<时间戳>）';
+
+/** 解出被 readPresetFile 包过一层的原始错误消息（避免提示文字套两层） */
+function underlyingMessage(cause: unknown): string {
+  const inner = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause;
+  return inner instanceof Error ? inner.message : String(inner);
+}
+
+/** 读预设文件；不存在返回 null。结构错误抛出（带文件名与重建指引） */
 export function readPresetFile(path: string): PresetFile | null {
   if (!existsSync(path)) return null;
-  const loaded = loadDoc(path);
+  let loaded: ReturnType<typeof loadDoc>;
+  try {
+    loaded = loadDoc(path);
+  } catch (cause) {
+    throw new Error(`${presetDamaged(path, cause)}\n${PRESET_REBUILD_HINT}`, { cause });
+  }
   return { path, doc: loaded.doc, mtimeMs: loaded.mtimeMs, items: presetItemsOf(loaded.doc) };
 }
 
-/** 项目预设（从任意设计稿/目录出发）；没有项目或没有文件都返回空列表 */
-export function listPresets(from: string): { path: string | null; items: PresetItem[] } {
+export interface PresetView {
+  path: string | null;
+  presetDoc: PenDocument | null;
+  warnings: string[];
+}
+
+/**
+ * 设计稿读写路径用的容错预设视图（D11）：预设坏了不再一坏全废——
+ * 降级为无预设 + 一条 warning（不静默）；预设/字体/审计命令仍走严格读取直接失败。
+ */
+export function projectPresetView(from: string): PresetView {
+  const path = presetPathFor(from);
+  if (path === null || !existsSync(path)) return { path, presetDoc: null, warnings: [] };
+  try {
+    return { path, presetDoc: readPresetFile(path)?.doc ?? null, warnings: [] };
+  } catch (cause) {
+    return {
+      path,
+      presetDoc: null,
+      warnings: [`${presetDamaged(path, underlyingMessage(cause))}\n已按无预设处理；可用 paintress preset seed <dir> --apply --force 重建`],
+    };
+  }
+}
+
+/** 项目预设（从任意设计稿/目录出发）；没有项目或没有文件都返回空列表。传 warnings 则容错（D11） */
+export function listPresets(from: string, warnings?: string[]): { path: string | null; items: PresetItem[] } {
   const path = presetPathFor(from);
   if (path === null) return { path: null, items: [] };
+  if (warnings !== undefined) {
+    const view = projectPresetView(from);
+    warnings.push(...view.warnings);
+    return { path, items: view.presetDoc === null ? [] : presetItemsOf(view.presetDoc) };
+  }
   const file = readPresetFile(path);
   return { path, items: file?.items ?? [] };
 }
@@ -320,17 +369,25 @@ export function withProjectPresets(doc: PenDocument, presetDoc: PenDocument | nu
 export function applyProjectPresets(
   doc: PenDocument,
   filePath: string,
-): { doc: PenDocument; presetNames: Set<string> } {
-  const p = presetPathFor(filePath);
-  const presetDoc = p === null ? null : (readPresetFile(p)?.doc ?? null);
-  return { doc: withProjectPresets(doc, presetDoc), presetNames: presetVarNames(presetDoc) };
+): { doc: PenDocument; presetNames: Set<string>; warnings: string[] } {
+  const view = projectPresetView(filePath);
+  return {
+    doc: withProjectPresets(doc, view.presetDoc),
+    presetNames: presetVarNames(view.presetDoc),
+    warnings: view.warnings,
+  };
 }
 
-/** 项目预设提供的变量名（校验用；只读名字，不做合并） */
-export function projectPresetNames(filePath: string): Set<string> {
-  const p = presetPathFor(filePath);
-  if (p === null) return new Set();
-  return presetVarNames(readPresetFile(p)?.doc ?? null);
+/** 项目预设提供的变量名（校验用；只读名字，不做合并）。传 warnings 则容错（D11） */
+export function projectPresetNames(filePath: string, warnings?: string[]): Set<string> {
+  if (warnings === undefined) {
+    const p = presetPathFor(filePath);
+    if (p === null) return new Set();
+    return presetVarNames(readPresetFile(p)?.doc ?? null);
+  }
+  const view = projectPresetView(filePath);
+  warnings.push(...view.warnings);
+  return presetVarNames(view.presetDoc);
 }
 
 /** 预设文件对应的变量名集合（校验时用来区分「未定义」与「来自项目预设」） */
@@ -568,10 +625,15 @@ export interface PresetGroupsResult {
   groups: Record<string, PresetGroup>;
 }
 
-/** 预设组列表（谱式）；没有项目文件就返回空 */
-export function listPresetGroups(from: string): PresetGroupsResult {
+/** 预设组列表（谱式）；没有项目文件就返回空。传 warnings 则容错（D11） */
+export function listPresetGroups(from: string, warnings?: string[]): PresetGroupsResult {
   const path = presetPathFor(from);
   if (path === null) return { path: null, groups: {} };
+  if (warnings !== undefined) {
+    const view = projectPresetView(from);
+    warnings.push(...view.warnings);
+    return { path, groups: presetGroupsOf(view.presetDoc) };
+  }
   return { path, groups: presetGroupsOf(readPresetFile(path)?.doc ?? null) };
 }
 
@@ -696,10 +758,15 @@ export interface FontRegistryFile {
   registry: FontRegistry;
 }
 
-/** 项目字体注册表（`x-paintress.fonts`）；没有预设文件就是空表 */
-export function projectFontRegistry(from: string): FontRegistryFile {
+/** 项目字体注册表（`x-paintress.fonts`）；没有预设文件就是空表。传 warnings 则容错（D11） */
+export function projectFontRegistry(from: string, warnings?: string[]): FontRegistryFile {
   const path = presetPathFor(from);
   if (path === null) return { path: null, registry: { families: {} } };
+  if (warnings !== undefined) {
+    const view = projectPresetView(from);
+    warnings.push(...view.warnings);
+    return { path, registry: fontRegistryOf(view.presetDoc) };
+  }
   return { path, registry: fontRegistryOf(readPresetFile(path)?.doc ?? null) };
 }
 
@@ -807,6 +874,8 @@ export interface SeedPlan {
   applied: boolean;
   created: { tokens: string[]; groups: string[]; fonts: string[]; defaultFont: boolean };
   skipped: { tokens: string[]; groups: string[]; fonts: string[]; defaultFont: boolean };
+  /** `--force` 重建时，坏掉的旧预设被改名到的位置 */
+  replaced?: string;
 }
 
 const SEED_TOKENS: { key: string; type: PresetType; value: string }[] = [
@@ -865,16 +934,40 @@ const SEED_DEFAULT_FONT = 'font-sans';
  * 预设种子：一次给出颜色 / 倒角 / 间距 / 字号 / 字体 + 六个常用 preset 组。
  * **只补缺失、永不覆盖**；默认 dry-run（`apply: true` 才落盘），只写一次文件。
  */
-export function seedDesignSystem(from: string, opts: { apply?: boolean } = {}): SeedPlan {
+export function seedDesignSystem(from: string, opts: { apply?: boolean; force?: boolean } = {}): SeedPlan {
   const apply = opts.apply === true;
+  const force = opts.force === true;
   // apply 也必须整段重读重算：另一个进程刚补过 token 时，created/skipped 不能沿用旧计划
-  return apply ? retryOnFileChange(() => seedDesignSystemOnce(from, true)) : seedDesignSystemOnce(from, false);
+  return apply
+    ? retryOnFileChange(() => seedDesignSystemOnce(from, true, force))
+    : seedDesignSystemOnce(from, false, force);
 }
 
-function seedDesignSystemOnce(from: string, apply: boolean): SeedPlan {
+/** 坏预设改名备份：__preset.ptr → __preset.ptr.bak-yyyyMMddHHmmss */
+function quarantinePreset(path: string): string {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '');
+  const bad = `${path}.bak-${stamp}`;
+  renameSync(path, bad);
+  return bad;
+}
+
+function seedDesignSystemOnce(from: string, apply: boolean, force: boolean): SeedPlan {
   const found = presetPathFor(from);
   const path = found ?? (apply ? presetFileForWrite(from).path : null);
-  const file = path === null ? null : readPresetFile(path);
+  let file: PresetFile | null = null;
+  let replaced: string | undefined;
+  if (path !== null) {
+    try {
+      file = readPresetFile(path);
+    } catch (cause) {
+      if (!apply || !force) {
+        const tail = apply ? '（要重建坏文件请加 --force）' : '（dry-run 需要加 --apply --force 才会重建）';
+        throw new Error(`${presetDamaged(path, underlyingMessage(cause))}\n${PRESET_REBUILD_HINT}${tail}`, { cause });
+      }
+      replaced = quarantinePreset(path);
+      file = null;
+    }
+  }
   const doc = file?.doc ?? emptyDoc();
   const items = file?.items ?? [];
   const groups = presetGroupsOf(doc);
@@ -892,7 +985,7 @@ function seedDesignSystemOnce(from: string, apply: boolean): SeedPlan {
   if (registry.default === undefined) created.defaultFont = true;
   else skipped.defaultFont = true;
 
-  if (!apply || path === null) return { applied: false, created, skipped };
+  if (!apply || path === null) return { applied: false, created, skipped, ...(replaced !== undefined ? { replaced } : {}) };
 
   const variables = { ...(doc.variables ?? {}) };
   const metaItems = { ...presetsMeta(doc).items };
@@ -930,5 +1023,5 @@ function seedDesignSystemOnce(from: string, apply: boolean): SeedPlan {
     } as PenDocument,
     { flavor: 'ptr', ...(file?.mtimeMs === undefined ? {} : { expectedMtimeMs: file.mtimeMs }) },
   );
-  return { applied: true, created, skipped };
+  return { applied: true, created, skipped, ...(replaced !== undefined ? { replaced } : {}) };
 }

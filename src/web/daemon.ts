@@ -5,7 +5,7 @@ import {
   appendFileSync, closeSync, existsSync, openSync, readFileSync, statSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,14 @@ import {
 import { planFonts } from '../doc/fonts.js';
 import { bindWithFallback, DEFAULT_PORT, type AccessInfo, type BindPreference, type Endpoint } from './bind.js';
 
+/**
+ * 渲染页的 CSP（S1）：默认全禁，只放开样式/图片/字体（设计稿可以引用外网资源）
+ * 与同源 base（<base href="/files/...">）；脚本由调用方按 embed 决定：
+ * iframe 路径 script-src 'none'，直接访问只放行本次响应 nonce 的热重载脚本。
+ */
+const RENDER_CSP_BASE =
+  "default-src 'none'; style-src 'unsafe-inline' https: http:; img-src 'self' data: https: http:; font-src 'self' data: https: http:; base-uri 'self'";
+
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -55,6 +63,7 @@ const MIME: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
@@ -63,6 +72,20 @@ const MIME: Record<string, string> = {
 
 function mimeOf(filePath: string): string {
   return MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+}
+
+/**
+ * `/files` 的扩展名白名单（D6）：只允许设计稿会引用的图片/矢量/字体。
+ * 项目根下的 .env / .git/config / .html 等一律 404——这是资源通道，不是文件浏览器。
+ */
+const FILE_ALLOW_EXT = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.avif',
+  '.svg', '.woff', '.woff2', '.ttf', '.otf',
+]);
+
+/** 隐藏文件/隐藏目录（路径任一段以 `.` 开头）也拒掉 */
+function hasHiddenSegment(relPath: string): boolean {
+  return relPath.split('/').some((seg) => seg.startsWith('.'));
 }
 
 /**
@@ -348,7 +371,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
   const syncProjectRoots = (): void => setProjectRoots(registry.all().map((p) => p.root));
   const fontReports = new FontReportStore();
   const changes = new ChangesStore();
-  const watchers = new WatchManager();
+  const watchers = new WatchManager({ log: (line) => daemonLog(line) });
   const versions = new VersionChecker();
   const startedAt = Date.now();
   /** 身份串：宿主侧探测必须回显它，避免「端口上蹲着别的程序」被当成成功 */
@@ -752,8 +775,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
     const url = new URL(req.url ?? '/', 'http://localhost');
     const segments = url.pathname.split('/').filter((s) => s !== '');
 
-    const send = (code: number, body: string, type = 'text/html; charset=utf-8'): void => {
-      res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
+    const send = (code: number, body: string, type = 'text/html; charset=utf-8', extra: Record<string, string> = {}): void => {
+      res.writeHead(code, {
+        'content-type': type,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        ...extra,
+      });
       res.end(body);
     };
     const sendJson = (code: number, payload: unknown): void =>
@@ -860,7 +888,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           const qProject = url.searchParams.get('project') ?? '';
           const qFile = url.searchParams.get('path') ?? '';
           if (req.method === 'POST') {
-            // 查看器 iframe 的探针结果：只读，不改设计稿
+            if (!isTrustedWrite(req)) {
+              sendJson(403, { ok: false, error: '缺少 x-paintress 头' });
+              return;
+            }
+            // 查看器父页面的探针结果：只读，不改设计稿
             const raw = await readBody();
             let body: Record<string, unknown>;
             try {
@@ -1015,6 +1047,10 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
             return;
           }
           if (req.method === 'POST') {
+            if (!isTrustedWrite(req)) {
+              sendJson(403, { ok: false, error: '缺少 x-paintress 头' });
+              return;
+            }
             const raw = await readBody();
             let body: Record<string, unknown>;
             try {
@@ -1046,6 +1082,10 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
             return;
           }
           if (req.method === 'DELETE') {
+            if (!isTrustedWrite(req)) {
+              sendJson(403, { ok: false, error: '缺少 x-paintress 头' });
+              return;
+            }
             const nodeId = url.searchParams.get('nodeId');
             const file = url.searchParams.get('file') ?? undefined;
             const cleared = nodeId === null ? marks.clear(qProject) : Number(marks.remove(qProject, nodeId, file));
@@ -1094,8 +1134,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
               sendJson(404, { ok: false, error: `未注册的项目：${qProject}` });
               return;
             }
-            const { path, items } = listPresets(entry.rootReal);
-            sendJson(200, { ok: true, path, items, groups: listPresetGroups(entry.rootReal).groups });
+            try {
+              const { path, items } = listPresets(entry.rootReal);
+              sendJson(200, { ok: true, path, items, groups: listPresetGroups(entry.rootReal).groups });
+            } catch (cause) {
+              // 预设文件坏了：这是「读预设」的接口，直接失败并给出 rebuild 提示（不返回半套面板）
+              sendJson(409, { ok: false, error: cause instanceof Error ? cause.message : String(cause) });
+            }
             return;
           }
           if (req.method === 'PUT' || req.method === 'POST') {
@@ -1125,8 +1170,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
               sendJson(400, { ok: false, error: '缺少 key 或 value' });
               return;
             }
-            // 改值可以不传 type：按现有预设类型推断
-            const existing = listPresets(entry.rootReal).items.find((p) => p.key === key);
+            // 改值可以不传 type：按现有预设类型推断（预设文件坏了就报带重建提示的错）
+            let existing: ReturnType<typeof listPresets>['items'][number] | undefined;
+            try {
+              existing = listPresets(entry.rootReal).items.find((p) => p.key === key);
+            } catch (cause) {
+              sendJson(409, { ok: false, error: cause instanceof Error ? cause.message : String(cause) });
+              return;
+            }
             const typeRaw = body['type'] ?? existing?.type;
             if (!isPresetType(typeRaw)) {
               sendJson(400, { ok: false, error: 'type 必须是 color / radius / spacing / fontSize / font' });
@@ -1277,17 +1328,19 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           return;
         }
         const loaded = loadDoc(abs);
-        // 项目预设：设计稿里只写 $key，值在 __preset.ptr 里存一份
-        const merged = applyProjectPresets(loaded.doc, abs).doc;
-        const { registry: fontRegistry } = projectFontRegistry(abs);
+        // 项目预设：设计稿里只写 $key，值在 __preset.ptr 里存一份（预设坏了就按无预设降级，不把页面卡死）
+        const applied = applyProjectPresets(loaded.doc, abs);
+        const merged = applied.doc;
+        const { registry: fontRegistry } = projectFontRegistry(abs, []);
         const fontPlan = planFonts(fontRegistry, (source) =>
           source.target === undefined ? null : filesUrl(entry.name, source.target),
         );
+        const embed = url.searchParams.get('embed') === '1';
         const rendered = renderDocument(merged, {
           title: relPath,
           fonts: fontPlan,
-          // 只有 iframe 嵌入时才有父页面接收字体探针
-          probeFonts: url.searchParams.get('embed') === '1',
+          // 只有 iframe 嵌入时才输出探测家族清单，由父页面（同源）读走并运行探针
+          probeFonts: embed,
         });
         // base href 让图像填充等相对资源解析到 /files/<project>/<dir>/
         const dir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/') + 1) : '';
@@ -1297,17 +1350,16 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           .map(encodeURIComponent)
           .join('/')}${dir ? '/' : ''}`;
         let html = rendered.html.replace('<head>', `<head>\n<base href="${baseHref}">`);
-        // 字体探针把结果写回 daemon，供 paintress_font list 读取
-        if (url.searchParams.get('embed') === '1') {
-          const fontApi = `/api/fonts?project=${encodeURIComponent(entry.name)}&path=${encodeURIComponent(relPath)}`;
-          html = html.replace('</head>', `<script>window.PAINTRESS_FONT_URL=${JSON.stringify(fontApi)}</script>\n</head>`);
-        }
-        // iframe 嵌入（embed=1）时由父页面订阅 SSE；直接访问时恢复自刷新（旧行为）
-        if (url.searchParams.get('embed') !== '1') {
-          const liveScript = `<script>\n(function(){\n  var es = new EventSource('/events?project=${encodeURIComponent(entry.name)}&path=${encodeURIComponent(relPath)}');\n  es.addEventListener('change', function(){ location.reload(); });\n})();\n</script>`;
+        // iframe 嵌入（embed=1）时由父页面订阅 SSE，渲染页零脚本；
+        // 直接访问时恢复自刷新（旧行为），脚本带本次响应的 nonce，CSP 只放行它
+        let csp = `${RENDER_CSP_BASE}; script-src 'none'`;
+        if (!embed) {
+          const nonce = randomBytes(16).toString('base64');
+          csp = `${RENDER_CSP_BASE}; script-src 'nonce-${nonce}'; connect-src 'self'`;
+          const liveScript = `<script nonce="${nonce}">\n(function(){\n  var es = new EventSource('/events?project=${encodeURIComponent(entry.name)}&path=${encodeURIComponent(relPath)}');\n  es.addEventListener('change', function(){ location.reload(); });\n})();\n</script>`;
           html = html.replace('</body>', `${liveScript}</body>`);
         }
-        send(200, html);
+        send(200, html, 'text/html; charset=utf-8', { 'content-security-policy': csp });
         return;
       }
 
@@ -1333,7 +1385,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
         }
         // SAFETY: node 取自同一份已过 schema 校验的 doc 树，单节点文档与整份文档同构
         const single = { ...doc, children: [node] } as unknown as PenDocument;
-        const { registry: fontRegistry } = projectFontRegistry(compPath);
+        const { registry: fontRegistry } = projectFontRegistry(compPath, []);
         const fontPlan = planFonts(fontRegistry, (source) =>
           source.target === undefined ? null : filesUrl(entry.name, source.target),
         );
@@ -1342,7 +1394,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           transparent: true,
           fonts: fontPlan,
         });
-        send(200, rendered.html);
+        send(200, rendered.html, 'text/html; charset=utf-8', {
+          'content-security-policy': `${RENDER_CSP_BASE}; script-src 'none'`,
+        });
         return;
       }
 
@@ -1361,6 +1415,10 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           return;
         }
         const ext = extname(abs).toLowerCase();
+        if (!FILE_ALLOW_EXT.has(ext) || hasHiddenSegment(relPath)) {
+          send(404, 'file not found', 'text/plain; charset=utf-8');
+          return;
+        }
         const isFont = ext === '.woff' || ext === '.woff2' || ext === '.ttf' || ext === '.otf';
         if (isFont) {
           // 只为防一次请求把内存打爆，不评判项目该放多大字体
@@ -1379,6 +1437,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
           'content-type': mimeOf(abs),
           // 字体分片很多（raybend 有 105 个），不做长缓存会每次刷新重取
           'cache-control': isFont ? 'public, max-age=31536000, immutable' : 'no-cache',
+          'x-content-type-options': 'nosniff',
+          // svg 可以被直接打开成文档：sandbox 让脚本不执行；<img> 引用不受影响
+          ...(ext === '.svg' ? { 'content-security-policy': 'sandbox' } : {}),
         });
         res.end(buf);
         return;
@@ -1552,38 +1613,89 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
    * 调用方以为锁已释放，紧接着 `startDaemon` 就撞上「已在运行」。
    * （v0.6.0 的 release 测试里就是这么连环挂的：idle 关停还在飞，close() 先返回了。）
    */
+  /** 关闭一个 net.Server，并给在途连接一个上限；超时就直接销毁，不让 shutdown 卡住锁（R2） */
+  function closeControlServer(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        for (const client of controlClients) client.destroy();
+        done();
+      }, ms);
+      timer.unref?.();
+      sockServer.close(() => {
+        clearTimeout(timer);
+        done();
+      });
+    });
+  }
+
   function shutdown(reason: string): Promise<void> {
     if (closingPromise !== null) return closingPromise;
     closing = true;
     closingPromise = (async () => {
-      if (!opts.quiet) daemonLog(`退出（${reason}）`);
-      clearInterval(idleTimer);
-      if (registryTimer !== null) clearTimeout(registryTimer);
-      for (const timer of autoDetachTimers.values()) clearTimeout(timer);
-      autoDetachTimers.clear();
-      // 先告诉开着的页面「要关了」，前端才能把状态停留在一个说得通的画面上（而不是网络错误）
-      for (const client of registryClients) {
-        try {
-          client.write(`event: shutdown\ndata: ${JSON.stringify({ reason, at: Date.now() })}\n\n`);
-          client.end();
-        } catch {
-          /* 已断开 */
+      try {
+        if (!opts.quiet) daemonLog(`退出（${reason}）`);
+        clearInterval(idleTimer);
+        if (registryTimer !== null) clearTimeout(registryTimer);
+        for (const timer of autoDetachTimers.values()) clearTimeout(timer);
+        autoDetachTimers.clear();
+        // 先告诉开着的页面「要关了」，前端才能把状态停留在一个说得通的画面上（而不是网络错误）
+        for (const client of registryClients) {
+          try {
+            client.write(`event: shutdown\ndata: ${JSON.stringify({ reason, at: Date.now() })}\n\n`);
+            client.end();
+          } catch {
+            /* 已断开 */
+          }
         }
+        registryClients.clear();
+        // end() 而非 destroy()：已排队的 shutdown 响应仍会发完，再关闭各 agent attach
+        for (const client of controlClients) client.end();
+        // 任何一步抛错都不能跳过 finally 里的 releaseLock：否则会留锁挂死
+        try {
+          await watchers.closeAll();
+        } catch (cause) {
+          daemonLog(`关闭文件监听失败：${cause instanceof Error ? cause.message : String(cause)}`);
+        }
+        await closeControlServer(2000);
+        controlClients.clear();
+        // HTTP/2 不适用；HTTP/1 的 SSE 是活跃连接，close() 本身不会结束它们
+        const httpClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        httpServer.closeAllConnections();
+        await Promise.race([
+          httpClosed,
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 2000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (cause) {
+        daemonLog(`退出时出错：${cause instanceof Error ? cause.message : String(cause)}`);
+      } finally {
+        releaseLock();
+        process.off('uncaughtException', onUncaught);
+        process.off('unhandledRejection', onUnhandled);
       }
-      registryClients.clear();
-      // end() 而非 destroy()：已排队的 shutdown 响应仍会发完，再关闭各 agent attach
-      for (const client of controlClients) client.end();
-      controlClients.clear();
-      await watchers.closeAll();
-      await new Promise<void>((resolve) => sockServer.close(() => resolve()));
-      // HTTP/2 不适用；HTTP/1 的 SSE 是活跃连接，close() 本身不会结束它们
-      const httpClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
-      httpServer.closeAllConnections();
-      await httpClosed;
-      releaseLock();
     })();
     return closingPromise;
   }
+
+  // 进程级兜底（R2）：未捕获异常/未处理拒绝 → 记日志 → 优雅关停（释锁）→ 非零退出
+  const onFatal = (kind: string, cause: unknown): void => {
+    daemonLog(`${kind}：${cause instanceof Error ? (cause.stack ?? cause.message) : String(cause)}`);
+    const hard = setTimeout(() => process.exit(1), 2000);
+    hard.unref?.();
+    void shutdown(kind).finally(() => process.exit(1));
+  };
+  const onUncaught = (cause: unknown): void => onFatal('uncaughtException', cause);
+  const onUnhandled = (cause: unknown): void => onFatal('unhandledRejection', cause);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
 
   return { port, pid: process.pid, close: () => shutdown('close'), registry, access: accessInfo ?? {
     url: `http://localhost:${port}/`,

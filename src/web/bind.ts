@@ -31,8 +31,9 @@ export const PORT_CANDIDATES = [DEFAULT_PORT, 6133, 6233] as const;
 /** 探测端点：回显 nonce，供从宿主侧确认「应答的是不是本次进程」 */
 export const PROBE_PATH = '/api/ping';
 
-export type BindMode = 'loopback' | 'all';
-export type BindPreference = 'auto' | BindMode;
+/** host = 单个网卡地址（WSL auto 兜底，不再绑 0.0.0.0）；all = 0.0.0.0（仅显式 --bind all） */
+export type BindMode = 'loopback' | 'host' | 'all';
+export type BindPreference = 'auto' | 'loopback' | 'all';
 export type AttemptResult = 'ok' | 'in-use' | 'windows-reserved' | 'windows-unreachable';
 export type WindowsVerdict = 'ok' | 'unavailable' | 'skipped';
 
@@ -100,7 +101,7 @@ export interface BindOptions {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** 单个候选的探测预算：loopback 要走 wslrelay 接管（实测 300ms–1.06s），all 是直连 */
-const PROBE_BUDGET_MS: Record<BindMode, number> = { loopback: 2000, all: 600 };
+const PROBE_BUDGET_MS: Record<BindMode, number> = { loopback: 2000, host: 600, all: 600 };
 const PROBE_INTERVAL_MS = 150;
 /** 单次 Windows 进程调用的硬超时；端到端探测会按剩余预算收紧它 */
 const INTEROP_TIMEOUT_MS = 4000;
@@ -109,19 +110,22 @@ function inRange(ranges: Array<[number, number]>, port: number): boolean {
   return ranges.some(([start, end]) => port >= start && port <= end);
 }
 
-const hostOf = (mode: BindMode): string => (mode === 'loopback' ? '127.0.0.1' : '0.0.0.0');
+const hostOf = (mode: 'loopback' | 'all'): string => (mode === 'loopback' ? '127.0.0.1' : '0.0.0.0');
 
-function candidatesFor(opts: BindOptions): Endpoint[] {
+function candidatesFor(opts: BindOptions, wsl: boolean, ipv4: string | null): Endpoint[] {
   const pref = opts.bind ?? 'auto';
   // 显式 --port：只试这一个端口、一种绑定 —— 「显式就不跳级」，被占直接报错
   if (opts.requestedPort !== undefined) {
-    const mode: BindMode = pref === 'all' ? 'all' : 'loopback';
+    const mode = pref === 'all' ? 'all' : 'loopback';
     return [{ port: opts.requestedPort, host: hostOf(mode), bind: mode }];
   }
-  const modes: BindMode[] = pref === 'auto' ? ['loopback', 'all'] : [pref];
-  return modes.flatMap((mode) =>
-    (opts.ports ?? PORT_CANDIDATES).map((port) => ({ port, host: hostOf(mode), bind: mode })),
-  );
+  const ports = opts.ports ?? PORT_CANDIDATES;
+  const loopback = ports.map((port): Endpoint => ({ port, host: hostOf('loopback'), bind: 'loopback' }));
+  if (pref === 'loopback') return loopback;
+  if (pref === 'all') return ports.map((port): Endpoint => ({ port, host: hostOf('all'), bind: 'all' }));
+  // auto（D7）：非 WSL 只试 loopback；WSL 里 loopback 全不可达时，兜底改绑网卡单 IP，不再绑 0.0.0.0
+  if (!wsl || ipv4 === null) return loopback;
+  return [...loopback, ...ports.map((port): Endpoint => ({ port, host: ipv4, bind: 'host' }))];
 }
 
 /** 运行一条 Windows 命令，收集 stdout（超时/不存在都返回 null） */
@@ -261,10 +265,13 @@ function ladderError(attempts: BindAttempt[], explicit: boolean): Error {
     'windows-reserved': '落在 Windows 保留端口段',
     'windows-unreachable': 'Windows 侧连不上（转发未建立）',
   };
-  const rows = attempts.map((a) => `  ${a.bind === 'all' ? '0.0.0.0' : '127.0.0.1'}:${a.port}  ${reason[a.result]}${a.detail ? `（${a.detail}）` : ''}`);
+  const rows = attempts.map((a) => {
+    const where = a.bind === 'loopback' ? '127.0.0.1' : a.bind === 'all' ? '0.0.0.0' : '网卡地址';
+    return `  ${where}:${a.port}  ${reason[a.result]}${a.detail ? `（${a.detail}）` : ''}`;
+  });
   const hint = explicit
-    ? '显式 --port 不跳级：换一个端口（--port <n>），或在 WSL 里用 --bind all 绑 0.0.0.0 让宿主直连。'
-    : '可用 --port <n> 指定端口、--bind all 直接绑 0.0.0.0，或把 Windows 动态端口段恢复默认（见 README「端口与宿主访问」）。';
+    ? '显式 --port 不跳级：换一个端口（--port <n>），或用 --bind all（0.0.0.0，会暴露到局域网）让宿主直连。'
+    : '可用 --port <n> 指定端口、--bind all 显式绑 0.0.0.0（会暴露到局域网），或把 Windows 动态端口段恢复默认（见 README「端口与宿主访问」）。';
   return new Error(`paintress web 没有可用端口，${attempts.length} 个候选全部失败：\n${rows.join('\n')}\n${hint}`);
 }
 
@@ -306,6 +313,13 @@ async function verifyCandidate(cand: Endpoint, ctx: ProbeContext): Promise<Windo
   return ok ? 'ok' : 'unreachable';
 }
 
+/** 报给人的登录主机名：loopback → localhost；host → 网卡地址本身；all（0.0.0.0）→ 网卡地址 */
+function hostForAccess(cand: Endpoint, ipv4: string | null): string {
+  if (cand.bind === 'loopback') return 'localhost';
+  if (cand.bind === 'host') return cand.host;
+  return ipv4 ?? cand.host;
+}
+
 /**
  * 走完阶梯并返回**已经 listen 成功且复核通过**的 server。
  * 调用方只需要接管返回值，不必关心中间换过几个候选。
@@ -318,9 +332,9 @@ export async function bindWithFallback(opts: BindOptions): Promise<{ server: Htt
   const ephemeral = opts.requestedPort === 0;
   const wsl = !ephemeral && (seams.isWsl ?? isWsl)();
   const requestedPort = opts.requestedPort ?? opts.ports?.[0] ?? DEFAULT_PORT;
-  const plan = candidatesFor(opts);
-  const attempts: BindAttempt[] = [];
   const ipv4 = (seams.hostIpv4 ?? defaultRouteIpv4)();
+  const plan = candidatesFor(opts, wsl, ipv4);
+  const attempts: BindAttempt[] = [];
   const probe = seams.probe ?? windowsProbe;
 
   // 能不能从宿主侧探测：注入的 probe 视为可用；否则要求 interop 与 Windows 系统盘都在
@@ -337,10 +351,10 @@ export async function bindWithFallback(opts: BindOptions): Promise<{ server: Htt
   const probeCtx: ProbeContext = { wsl, canProbe, ipv4, nonce: opts.nonce, probe };
 
   for (const cand of plan) {
-    // WSL 的 all 模式必须有一个宿主真能访问的网卡地址；没有就不能把 0.0.0.0 当 URL 报成功。
-    if (wsl && cand.bind === 'all' && ipv4 === null) {
+    // WSL 的 all / host 模式必须有一个宿主真能访问的网卡地址；没有就不能把 0.0.0.0 当 URL 报成功。
+    if (wsl && (cand.bind === 'all' || cand.bind === 'host') && ipv4 === null) {
       attempts.push({ port: cand.port, bind: cand.bind, result: 'windows-unreachable', detail: '找不到默认路由网卡的 IPv4 地址' });
-      log(`${cand.port} (all) 没有可供宿主访问的网卡地址，换下一个`);
+      log(`${cand.port} (${cand.bind}) 没有可供宿主访问的网卡地址，换下一个`);
       continue;
     }
 
@@ -357,7 +371,8 @@ export async function bindWithFallback(opts: BindOptions): Promise<{ server: Htt
       await listenOn(server, cand);
     } catch (cause) {
       const code = (cause as NodeJS.ErrnoException).code;
-      if (code === 'EADDRINUSE' || code === 'EACCES') {
+      // EADDRNOTAVAIL：绑定的网卡地址已经不在了（网卡重启 / 地址变动）——同样换下一个候选
+      if (code === 'EADDRINUSE' || code === 'EACCES' || code === 'EADDRNOTAVAIL') {
         attempts.push({ port: cand.port, bind: cand.bind, result: 'in-use', detail: String(code) });
         log(`${cand.port} (${cand.bind}) 本机不可用（${code}），换下一个`);
         continue;
@@ -378,7 +393,7 @@ export async function bindWithFallback(opts: BindOptions): Promise<{ server: Htt
     // port 0 = 内核分配（测试/嵌入场景）：以实际地址为准，不算跳级
     const resolved = server.address();
     const actualPort = typeof resolved === 'object' && resolved !== null ? resolved.port : cand.port;
-    const host = cand.bind === 'loopback' ? 'localhost' : (ipv4 ?? cand.host);
+    const host = hostForAccess(cand, ipv4);
     const access: AccessInfo = {
       url: `http://${host}:${actualPort}/`,
       host,
@@ -389,7 +404,8 @@ export async function bindWithFallback(opts: BindOptions): Promise<{ server: Htt
       attempts,
     };
     if (access.jumped) log(`端口 ${requestedPort} 不可用，已改用 ${actualPort}`);
-    if (cand.bind === 'all') log(`已绑定 0.0.0.0:${actualPort} —— 宿主浏览器用 ${access.url}（localhost 走不通）`);
+    if (cand.bind === 'all') log(`已绑定 0.0.0.0:${actualPort}（局域网可达，无鉴权）—— 宿主浏览器用 ${access.url}（localhost 走不通）`);
+    if (cand.bind === 'host') log(`已绑定网卡地址 ${cand.host}:${actualPort} —— 宿主浏览器用 ${access.url}（localhost 走不通）`);
     return { server, endpoint: { ...cand, port: actualPort }, access };
   }
 

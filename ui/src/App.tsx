@@ -14,6 +14,7 @@ import {
   fetchNotes,
   fetchPresets,
   fetchProjects,
+  postFontReport,
   setPresetValue,
   registryEventsUrl,
   renderUrl,
@@ -160,18 +161,6 @@ export default function App() {
     const file = activeFile();
     document.title =
       file !== null ? `${file} · paintress` : project !== null ? `${project} · paintress` : 'paintress · design viewer';
-  });
-  onMount(() => {
-    const onMessage = (ev: MessageEvent): void => {
-      const data = ev.data as { type?: unknown; checked?: unknown; missing?: unknown } | null;
-      if (data === null || typeof data !== 'object' || data.type !== 'paintress-fonts') return;
-      setFontReport({
-        checked: Array.isArray(data.checked) ? data.checked.map(String) : [],
-        missing: Array.isArray(data.missing) ? data.missing.map(String) : [],
-      });
-    };
-    window.addEventListener('message', onMessage);
-    onCleanup(() => window.removeEventListener('message', onMessage));
   });
   const [marks, setMarks] = createSignal<Mark[]>([]);
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
@@ -1025,10 +1014,55 @@ export default function App() {
     }, 300);
   }
 
+  /**
+   * 字体可用性探针（S1）：渲染页不带脚本，由父页面读 `<meta name="paintress-fonts">` 的家族清单，
+   * 用 iframe 自己的 canvas 量宽度（document.fonts.check 对缺失系统字体也返回 true），
+   * 结果既更新徽章也回写 daemon；等待策略与旧脚本一致：document.fonts.ready 与 3s 超时赛跑。
+   */
+  async function probeFrameFonts(doc: Document, win: Window, project: string, file: string): Promise<void> {
+    const raw = doc.querySelector('meta[name="paintress-fonts"]')?.getAttribute('content') ?? '';
+    let families: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) families = parsed.map(String);
+    } catch {
+      return;
+    }
+    if (families.length === 0) return;
+    const wait = new Promise<void>((resolve) => window.setTimeout(resolve, 3000));
+    await Promise.race([win.document.fonts ? win.document.fonts.ready : Promise.resolve(), wait]);
+    // 切了稿就丢弃上一张的探针结果
+    if (activeProject() !== project || activeFile() !== file) return;
+    const ctx = doc.createElement('canvas').getContext('2d');
+    if (ctx === null) return;
+    const text = '漢字Abc123 光伴';
+    const width = (family: string, fallback: string): number => {
+      ctx.font = `32px ${JSON.stringify(family)}, ${fallback}`;
+      return ctx.measureText(text).width;
+    };
+    const serifBase = width('__paintress_missing__', 'serif');
+    const monoBase = width('__paintress_missing__', 'monospace');
+    const missing = families.filter(
+      (family) =>
+        Math.abs(width(family, 'serif') - serifBase) < 0.5 &&
+        Math.abs(width(family, 'monospace') - monoBase) < 0.5,
+    );
+    setFontReport({ checked: families, missing });
+    void postFontReport(project, file, families, missing).catch(() => {
+      /* 回写失败不影响徽章显示 */
+    });
+  }
+
   function bindFrame(): void {
     const doc = frameDoc();
     if (!doc) return;
     frameReady = true;
+    const probeProject = activeProject();
+    const probeFile = activeFile();
+    const frameWin = frameEl?.contentWindow;
+    if (probeProject !== null && probeFile !== null && frameWin) {
+      void probeFrameFonts(doc, frameWin, probeProject, probeFile);
+    }
     ensureFrameStyle();
     applyCanvasBg();
     viewportCtl?.destroy();
@@ -1660,7 +1694,7 @@ export default function App() {
                 }}
                 class="preview"
                 title="design preview"
-                sandbox="allow-same-origin allow-scripts"
+                sandbox="allow-same-origin"
                 src={iframeSrc()}
                 onLoad={bindFrame}
               />

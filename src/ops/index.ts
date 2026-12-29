@@ -1,5 +1,6 @@
 import { schemaForType, type PenDocument, type PenNode } from '../schema/index.js';
 import { genId, collectIds } from '../doc/id.js';
+import { nodeSchemaIssues } from '../doc/validate.js';
 
 /**
  * 操作层：全部作用于内存中的文档对象（纯函数式，不碰文件系统）。
@@ -95,13 +96,12 @@ export type GetResult = {
 
 /**
  * 取单节点子树；depth=0 只取本节点，children 以 [...] 标记省略。
- * `id='root'` 取文档根（depth 1 = 每块画板一层）；若真实节点占用了 root，真实节点优先，保留旧读取行为。
+ * `id='root'` 永远取文档根（depth 1 = 每块画板一层）：root 是保留给文档根的伪 id（S4），
+ * 真实节点占用 root 是非法状态（validate 报 error，insert 拒绝）。
  */
 export function get(doc: PenDocument, id: string, depth = Infinity): GetResult | null {
-  const ref = buildIndex(doc).get(id);
-  // root 只是缺省伪 id，不能遮住真实节点：demo/hello.ptr 的顶层画板就叫 root。
   const root: AnyNode = { id: ROOT_ID, type: 'document', children: doc.children };
-  const source = ref?.node ?? (id === ROOT_ID ? root : undefined);
+  const source = id === ROOT_ID ? root : buildIndex(doc).get(id)?.node;
   if (!source) return null;
   let truncated = false;
   const copy = (node: AnyNode, d: number): AnyNode => {
@@ -124,13 +124,21 @@ export interface UpdateResult {
   changed: string[];
 }
 
-/** 浅合并更新节点属性。id 与 type 不可通过 update 改变。 */
+/** 浅合并更新节点属性。id 与 type 不可通过 update 改变；合并后的节点（含子树）必须过 schema（S2）。 */
 export function update(doc: PenDocument, id: string, patch: Record<string, unknown>): UpdateResult {
+  if (id === ROOT_ID) throw new Error('root 是文档根，不能 update');
   const index = buildIndex(doc);
   const ref = index.get(id);
   if (!ref) throw new Error(`节点不存在：${id}`);
   if ('id' in patch && patch['id'] !== id) throw new Error('禁止通过 update 修改 id');
   if ('type' in patch && patch['type'] !== ref.node['type']) throw new Error('禁止通过 update 修改 type（用 replace 语义）');
+  // 先在副本上合并并校验（含子树）：不合法就不动原件，也不落盘
+  const merged: AnyNode = { ...ref.node, ...patch };
+  const issues = nodeSchemaIssues(merged);
+  if (issues.length > 0) {
+    const first = issues[0];
+    throw new Error(`节点字段不合法（${id}）：${first ? `${first.path}: ${first.message}` : '未知错误'}`);
+  }
   const changed: string[] = [];
   for (const [k, v] of Object.entries(patch)) {
     if (ref.node[k] !== v) {
@@ -141,17 +149,61 @@ export function update(doc: PenDocument, id: string, patch: Record<string, unkno
   return { changed };
 }
 
-/** 插入子节点。缺 id 先生成再校验；已知类型走严格 schema，未知类型宽松透传；返回新节点 id。 */
-export function insert(doc: PenDocument, parentId: string | 'root', node: unknown, index?: number): string {
-  if (!node || typeof node !== 'object') throw new Error('插入节点必须是对象');
-  const draft = { ...(node as Record<string, unknown>) };
+/** 插入时被重排/补齐的子树 id（from 缺省 = 原来没有 id，这次补上） */
+export interface RenamedId {
+  from?: string;
+  to: string;
+}
+
+export interface InsertResult {
+  id: string;
+  renamed: RenamedId[];
+}
+
+/**
+ * 插入子节点。已知类型（及整棵子树）走严格 schema，未知类型宽松透传；
+ * 顶层 id 显式给出且冲突 → 拒绝；子树里的后代缺 id / 冲突 / 占用保留字 root → 自动补/换新 id 并返回对照（S3/S4）。
+ */
+export function insert(doc: PenDocument, parentId: string | 'root', node: unknown, index?: number): InsertResult {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) throw new Error('插入节点必须是对象');
+  // 深拷：下面会改写子树 id；不好把调用方的对象改脏（JSON 数据可 structuredClone）
+  const draft = structuredClone(node) as Record<string, unknown>;
   const type = draft['type'];
   if (typeof type !== 'string') throw new Error('插入节点缺少 type 字段');
   const taken = new Set(collectIds(doc.children));
-  if (typeof draft['id'] !== 'string' || draft['id'] === '') {
+  if (typeof draft['id'] === 'string' && draft['id'] !== '') {
+    if (draft['id'] === ROOT_ID) throw new Error(`id 不可用（保留给文档根）：${ROOT_ID}`);
+    if (taken.has(draft['id'])) throw new Error(`id 已存在：${draft['id']}`);
+  } else {
     draft['id'] = genId(taken);
-  } else if (taken.has(String(draft['id']))) {
-    throw new Error(`id 已存在：${String(draft['id'])}`);
+  }
+  const renamed: RenamedId[] = [];
+  const used = new Set(taken);
+  used.add(String(draft['id']));
+  const fixDescendants = (current: AnyNode): void => {
+    const kids = current['children'];
+    if (!Array.isArray(kids)) return;
+    for (const raw of kids) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const child = raw as AnyNode;
+      const oldId = child['id'];
+      const clash = typeof oldId !== 'string' || oldId === '' || oldId === ROOT_ID || used.has(oldId);
+      if (clash) {
+        const fresh = genId(used);
+        child['id'] = fresh;
+        renamed.push(typeof oldId === 'string' && oldId !== '' ? { from: oldId, to: fresh } : { to: fresh });
+        used.add(fresh);
+      } else {
+        used.add(oldId);
+      }
+      fixDescendants(child);
+    }
+  };
+  fixDescendants(draft);
+  const issues = nodeSchemaIssues(draft);
+  if (issues.length > 0) {
+    const first = issues[0];
+    throw new Error(`插入节点不合法：${first ? `${first.path}: ${first.message}` : '未知错误'}`);
   }
   const parsed = schemaForType(type).safeParse(draft);
   if (!parsed.success) {
@@ -160,7 +212,7 @@ export function insert(doc: PenDocument, parentId: string | 'root', node: unknow
   }
   const target = parsed.data as AnyNode;
   let container: AnyNode | null = null;
-  if (parentId !== 'root') {
+  if (parentId !== ROOT_ID) {
     const idx = buildIndex(doc).get(parentId);
     if (!idx) throw new Error(`父节点不存在：${parentId}`);
     if (!Array.isArray(idx.node['children'])) idx.node['children'] = [];
@@ -174,40 +226,48 @@ export function insert(doc: PenDocument, parentId: string | 'root', node: unknow
     kids.splice(index, 0, target);
   }
   setChildren(container, doc, kids);
-  return String(target['id']);
+  return { id: String(target['id']), renamed };
 }
 
-/** 删除节点（含子树）。返回被删除的节点。 */
+/** 删除节点（含子树）。按索引解析出的那个节点对象删除（重复 id 的旧文档里也只删一个）；返回被删节点。 */
 export function remove(doc: PenDocument, id: string): PenNode {
+  if (id === ROOT_ID) throw new Error('root 是文档根，不能删除');
   const index = buildIndex(doc);
   const ref = index.get(id);
   if (!ref) throw new Error(`节点不存在：${id}`);
   const container = ref.parent;
-  const kids = childrenOf(container, doc).filter((k) => !(k && typeof k === 'object' && (k as AnyNode)['id'] === id));
-  setChildren(container, doc, kids);
+  const kids = childrenOf(container, doc);
+  const at = kids.indexOf(ref.node);
+  if (at === -1) throw new Error(`节点不存在：${id}`);
+  setChildren(container, doc, [...kids.slice(0, at), ...kids.slice(at + 1)]);
   return ref.node as PenNode;
 }
 
 /** 移动/重排：把节点挂到新父（或根）下指定位置。 */
 export function move(doc: PenDocument, id: string, newParentId: string | 'root', index?: number): void {
+  if (id === ROOT_ID) throw new Error('root 是文档根，不能移动');
   if (newParentId === id) throw new Error('不能把节点移动到自己下面');
   const indexMap = buildIndex(doc);
   const ref = indexMap.get(id);
   if (!ref) throw new Error(`节点不存在：${id}`);
   // 防环：newParent 不能在 id 的子树里
-  let ancestor: AnyNode | null = newParentId === 'root' ? null : (indexMap.get(newParentId)?.node ?? null);
+  let ancestor: AnyNode | null = newParentId === ROOT_ID ? null : (indexMap.get(newParentId)?.node ?? null);
   while (ancestor !== null) {
     if (ancestor['id'] === id) throw new Error('不能把节点移动到它自己的子树下（会成环）');
     const next = indexMap.get(String(ancestor['id']))?.parent ?? null;
     if (next === null) break;
     ancestor = next;
   }
+  // 记下原位置（容器 + 索引）：回滚不能靠 id 再找，重复 id 旧文档里那条路有歧义
+  const originalParent = ref.parent;
+  const originalAt = childrenOf(originalParent, doc).indexOf(ref.node);
   const node = remove(doc, id);
   try {
     insert(doc, newParentId, node, index);
   } catch (cause) {
-    // 回滚：放回原位
-    insert(doc, ref.parent ? String(ref.parent['id']) : 'root', node);
+    const kids = [...childrenOf(originalParent, doc)];
+    kids.splice(originalAt < 0 ? kids.length : originalAt, 0, node);
+    setChildren(originalParent, doc, kids);
     throw new Error(`移动失败已回滚：${cause instanceof Error ? cause.message : String(cause)}`, { cause });
   }
 }

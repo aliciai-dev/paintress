@@ -140,10 +140,11 @@ describe('写工具（临时副本上）', () => {
       path: tmpFile,
       parent: 'root',
       node: { type: 'note', name: 'MCP 注', content: '来自 MCP' },
-    })) as { ok: boolean; result: string };
+    })) as { ok: boolean; result: { id: string; renamed: unknown[] } };
     expect(res['ok']).toBe(true);
-    const newId = res['result'];
+    const newId = res['result'].id;
     expect(newId).toMatch(/^[A-Za-z0-9]{5}$/);
+    expect(res['result'].renamed).toEqual([]);
     const got = (await call('paintress_get', { path: tmpFile, id: newId })) as Record<string, unknown>;
     expect(got['node']).toMatchObject({ name: 'MCP 注' });
   });

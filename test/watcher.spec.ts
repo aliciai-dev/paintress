@@ -70,3 +70,49 @@ describe('设计稿目录监听', () => {
     await waitFor(() => events.some((file) => file.endsWith('allowed.pen')));
   });
 });
+
+describe('watcher 出错不杀进程（R1）', () => {
+  let root: string;
+  let manager: WatchManager;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'paintress-watch-err-'));
+  });
+
+  afterEach(async () => {
+    await manager.closeAll();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('acquire 的 watcher 收到 error 只记日志，不抛未捕获异常', async () => {
+    const logs: string[] = [];
+    manager = new WatchManager({ log: (line) => logs.push(line) });
+    const target = join(root, 'a.ptr');
+    writeFileSync(target, '{}');
+    const release = manager.acquire(target, () => {});
+    // SAFETY: 测试通过私有表拿到真实 chokidar 实例来注入一次 error 事件
+    const entries = (manager as unknown as { entries: Map<string, { watcher: { emit(event: string, err: unknown): void } }> }).entries;
+    const watcher = entries.get(target)?.watcher;
+    expect(watcher).toBeDefined();
+    expect(() => watcher!.emit('error', new Error('boom'))).not.toThrow();
+    expect(logs.some((line) => line.includes('文件监听出错'))).toBe(true);
+    release();
+  });
+
+  it('watchDesigns 收到 error 后重建，后续新增仍会推送', async () => {
+    const logs: string[] = [];
+    const events: string[] = [];
+    manager = new WatchManager({ log: (line) => logs.push(line) });
+    const handle = manager.watchDesigns(root, 3, (file) => events.push(file));
+    await handle.ready;
+    // SAFETY: 测试通过私有表拿到该 root 的 handle（带 currentWatcher 诊断入口）来注入 error
+    const designs = (manager as unknown as { designs: Map<string, { currentWatcher(): { emit(event: string, err: unknown): void } | null }> }).designs;
+    const watcher = designs.get(root)?.currentWatcher();
+    expect(watcher).toBeDefined();
+    watcher!.emit('error', new Error('boom'));
+    expect(logs.some((line) => line.includes('目录监听出错'))).toBe(true);
+    await delay(1300); // 重建窗口 1s
+    writeFileSync(join(root, 'after.ptr'), '{}');
+    await waitFor(() => events.some((file) => file.endsWith('after.ptr')));
+  });
+});

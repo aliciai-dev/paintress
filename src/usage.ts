@@ -68,7 +68,7 @@ export const USAGE: readonly CommandUsage[] = [
   },
   {
     name: 'get',
-    summary: '取一个节点子树（root 未占用时指文档根）',
+    summary: '取一个节点子树（root 永远指文档根）',
     usage: 'paintress get <file> <id> [--depth n]',
     example: 'paintress get design/home.ptr root --depth 1   # 每块画板一层，带 x/y/宽高',
   },
@@ -80,7 +80,7 @@ export const USAGE: readonly CommandUsage[] = [
   },
   {
     name: 'insert',
-    summary: '插入一个子节点（缺 id 时自动生成）',
+    summary: '插入一个子节点（缺 id 自动生成；冲突后代自动重排）',
     usage: "paintress insert <file> <parent|root> '<node-json>' [--index n]",
     example: `paintress insert design/home.ptr root '{"type":"frame","name":"Card"}'`,
   },
@@ -136,8 +136,8 @@ export const USAGE: readonly CommandUsage[] = [
   },
   {
     name: 'preset seed',
-    usage: 'paintress preset seed [dir] [--apply]',
-    example: 'paintress preset seed design/ --apply',
+    usage: 'paintress preset seed [dir] [--apply] [--force]',
+    example: 'paintress preset seed design/ --apply   # 预设文件损坏时加 --force：先把坏文件改名 .bak-<时间戳> 再重建',
   },
   { name: 'preset groups', usage: 'paintress preset groups [dir]' },
   {

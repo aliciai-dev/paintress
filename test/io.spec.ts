@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, utimesSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,10 +8,15 @@ import { loadDoc, saveDoc, serializeDoc, FileChangedError, retryOnFileChange } f
 const fixtures = join(import.meta.dirname, 'fixtures');
 let tmp: string;
 
+const prevHome = process.env['PAINTRESS_HOME'];
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'paintress-io-'));
+  // 备份默认落 PAINTRESS_HOME：测试统一隔离到临时目录，不写用户的 ~/.paintress
+  process.env['PAINTRESS_HOME'] = join(tmp, 'home');
 });
 afterAll(() => {
+  if (prevHome === undefined) delete process.env['PAINTRESS_HOME'];
+  else process.env['PAINTRESS_HOME'] = prevHome;
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -181,5 +186,117 @@ describe('写冲突重试（retryOnFileChange）', () => {
       }),
     ).toThrow(/结构校验失败/);
     expect(attempts).toBe(1);
+  });
+});
+
+describe('写严读松（S2）', () => {
+  it('节点字段不合法：loadDoc 仍可读，validation.errors 带字段路径', () => {
+    const file = join(tmp, 'broken-nodes.ptr');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: '2.22',
+        children: [
+          { type: 'frame', id: 'top', width: '33%', height: 100 },
+          { type: 'frame', id: 'a', width: 10, height: 10, children: [{ type: 'text', id: 't', content: 'x', fontSize: 'big' }] },
+        ],
+      }),
+      'utf8',
+    );
+    const loaded = loadDoc(file);
+    expect(loaded.validation.ok).toBe(false);
+    const paths = loaded.validation.errors.map((e) => e.path).join('\n');
+    expect(paths).toContain('children/0/width');
+    expect(paths).toContain('children/1/children/0/fontSize');
+    // 读路径仍拿到完整节点
+    expect((loaded.doc.children[0] as Record<string, unknown>)['id']).toBe('top');
+  });
+
+  it('根形状坏掉（children 不是数组）：抛错带文件路径与字段', () => {
+    const file = join(tmp, 'broken-root.ptr');
+    writeFileSync(file, JSON.stringify({ version: '2.22', children: 'nope' }), 'utf8');
+    expect(() => loadDoc(file)).toThrow(/文档结构不合法/);
+    expect(() => loadDoc(file)).toThrow(/children/);
+    expect(() => loadDoc(file)).toThrow(file);
+  });
+});
+
+
+describe('备份与 fsync（R3）', () => {
+  function walkFiles(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkFiles(abs));
+      else out.push(abs);
+    }
+    return out;
+  }
+
+  it('默认备份落 PAINTRESS_HOME/backups，同名不同目录不互相覆盖', () => {
+    const home = join(tmp, 'home-backups');
+    const prev = process.env['PAINTRESS_HOME'];
+    process.env['PAINTRESS_HOME'] = home;
+    try {
+      const d1 = join(tmp, 'proj-a');
+      const d2 = join(tmp, 'proj-b');
+      mkdirSync(d1, { recursive: true });
+      mkdirSync(d2, { recursive: true });
+      const f1 = join(d1, 'home.ptr');
+      const f2 = join(d2, 'home.ptr');
+      writeFileSync(f1, JSON.stringify({ version: '2.22', children: [] }), 'utf8');
+      writeFileSync(f2, JSON.stringify({ version: '2.22', children: [] }), 'utf8');
+      const l1 = loadDoc(f1);
+      saveDoc(f1, l1.doc, { expectedMtimeMs: l1.mtimeMs, flavor: 'ptr' });
+      const l2 = loadDoc(f2);
+      saveDoc(f2, l2.doc, { expectedMtimeMs: l2.mtimeMs, flavor: 'ptr' });
+      const files = walkFiles(join(home, 'backups'));
+      expect(files.length).toBeGreaterThanOrEqual(2);
+      expect(files.every((f) => f.endsWith('home.ptr'))).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env['PAINTRESS_HOME'];
+      else process.env['PAINTRESS_HOME'] = prev;
+    }
+  });
+
+  it('超过保留份数时自动裁掉最旧的备份目录', () => {
+    const home = join(tmp, 'home-retention');
+    const prev = process.env['PAINTRESS_HOME'];
+    process.env['PAINTRESS_HOME'] = home;
+    try {
+      const root = join(home, 'backups');
+      for (let i = 0; i < 205; i++) {
+        mkdirSync(join(root, `19990101-0000${String(i).padStart(2, '0')}-000`), { recursive: true });
+      }
+      const file = join(tmp, 'retention.ptr');
+      writeFileSync(file, JSON.stringify({ version: '2.22', children: [] }), 'utf8');
+      const loaded = loadDoc(file);
+      saveDoc(file, loaded.doc, { expectedMtimeMs: loaded.mtimeMs, flavor: 'ptr' });
+      const dirs = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory());
+      expect(dirs.length).toBeLessThanOrEqual(200);
+      // 最旧的那批被裁掉了
+      expect(existsSync(join(root, '19990101-000000-000'))).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env['PAINTRESS_HOME'];
+      else process.env['PAINTRESS_HOME'] = prev;
+    }
+  });
+
+  it('备份失败不阻断写入，但通过 warn 报出来', () => {
+    const file = join(tmp, 'warn-backup.ptr');
+    writeFileSync(file, JSON.stringify({ version: '2.22', children: [] }), 'utf8');
+    const loaded = loadDoc(file);
+    const blocker = join(tmp, 'not-a-dir');
+    writeFileSync(blocker, 'x', 'utf8');
+    const warnings: string[] = [];
+    const mtime = saveDoc(file, loaded.doc, {
+      expectedMtimeMs: loaded.mtimeMs,
+      flavor: 'ptr',
+      backupDir: join(blocker, 'sub'),
+      warn: (m) => warnings.push(m),
+    });
+    // 注意上面第二个参数应是文档本身
+    expect(mtime).toBeGreaterThan(0);
+    expect(warnings.some((m) => m.includes('备份失败'))).toBe(true);
   });
 });

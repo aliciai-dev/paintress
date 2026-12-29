@@ -109,6 +109,31 @@ const documentObject = z
 
 export const DocumentObjectSchema: TypedObject<PenDocument> = documentObject;
 
+/**
+ * 读入路径的根形状：children 只要求是数组（节点逐个由 validate 的逐节点校验看）。
+ * 用途：loadDoc 只对根形状报错，节点级结构违规记进 validation.errors（写严读松）。
+ */
+export interface DocumentRoot {
+  version: string;
+  fileToken?: string;
+  themes?: Record<string, string[]>;
+  imports?: Record<string, string>;
+  variables?: Record<string, VariableDef>;
+  children: unknown[];
+  [key: string]: unknown;
+}
+
+const documentRootObject = z
+  .object({
+    version: z.string(),
+    fileToken: z.string().optional(),
+    themes: z.record(z.array(z.string())).optional(),
+    imports: z.record(z.string()).optional(),
+    variables: z.record(variableDefObject).optional(),
+    children: z.array(z.unknown()),
+  })
+  .passthrough();
+
 const refinedDocument = documentObject.superRefine((doc, ctx) => {
   if (X_PAINTRESS_KEY in doc) {
     const parsed = xPaintressObject.safeParse((doc as Record<string, unknown>)[X_PAINTRESS_KEY]);
@@ -119,6 +144,17 @@ const refinedDocument = documentObject.superRefine((doc, ctx) => {
 });
 
 export const DocumentSchema: TypedSchema<PenDocument> = refinedDocument;
+
+const refinedRoot = documentRootObject.superRefine((doc, ctx) => {
+  if (X_PAINTRESS_KEY in doc) {
+    const parsed = xPaintressObject.safeParse((doc as Record<string, unknown>)[X_PAINTRESS_KEY]);
+    if (!parsed.success) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [X_PAINTRESS_KEY], message: 'x-paintress 结构不合法' });
+    }
+  }
+});
+
+export const DocumentRootSchema: TypedSchema<DocumentRoot> = refinedRoot;
 
 const ptrIntersection = refinedDocument.and(
   z.object({ [X_PAINTRESS_KEY]: xPaintressObject }).passthrough(),
@@ -135,7 +171,8 @@ const _variableDefMatches: AssertSame<z.infer<typeof variableDefObject>, Variabl
 const _themedValueMatches: AssertSame<z.infer<typeof themedValueObject>, ThemedValue> = true;
 const _xPaintressMatches: AssertSame<z.infer<typeof xPaintressObject>, XPaintress> = true;
 const _documentMatches: AssertSame<z.infer<typeof documentObject>, PenDocument> = true;
+const _documentRootMatches: AssertSame<z.infer<typeof documentRootObject>, DocumentRoot> = true;
 const _ptrDocumentMatches: AssertSame<z.infer<typeof ptrIntersection>, PtrDocument> = true;
 
 /** 读取断言常量，避免 unused 检查噪音。 */
-void [_variableDefMatches, _themedValueMatches, _xPaintressMatches, _documentMatches, _ptrDocumentMatches];
+void [_variableDefMatches, _themedValueMatches, _xPaintressMatches, _documentMatches, _documentRootMatches, _ptrDocumentMatches];

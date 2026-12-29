@@ -23,6 +23,8 @@ type DesignListener = (absPath: string, kind: DesignChangeKind) => void;
 
 interface DesignWatchEntry extends DesignWatchHandle {
   depth: number;
+  /** 当前这一代 watcher（诊断与测试用；重建后会换成新实例） */
+  currentWatcher(): FSWatcher | null;
 }
 
 type ChangeListener = (absPath: string) => void;
@@ -50,9 +52,19 @@ interface Entry {
   listeners: Set<ChangeListener>;
 }
 
+export interface WatchManagerOptions {
+  /** 监听出错只记日志，不把错误抛给进程（EventEmitter 无 error 监听会直接抛） */
+  log?: (line: string) => void;
+}
+
 export class WatchManager {
   private readonly entries = new Map<string, Entry>();
   private readonly designs = new Map<string, DesignWatchEntry>();
+  private readonly log: (line: string) => void;
+
+  constructor(opts: WatchManagerOptions = {}) {
+    this.log = opts.log ?? ((): void => {});
+  }
 
   /** 取得对某文件的监听；返回释放函数 */
   acquire(absPath: string, onChange: ChangeListener): () => void {
@@ -75,6 +87,10 @@ export class WatchManager {
       watcher.on('unlink', () => {
         for (const cb of created.listeners) cb(absPath);
       });
+      // 没有 error 监听时 EventEmitter 会抛未捕获异常，一次 inotify 抖动就能打死 daemon
+      watcher.on('error', (err) => {
+        this.log(`文件监听出错（${absPath}）：${err instanceof Error ? err.message : String(err)}`);
+      });
       entry = created;
       this.entries.set(absPath, entry);
     }
@@ -91,7 +107,9 @@ export class WatchManager {
       cur.refs -= 1;
       if (cur.refs <= 0) {
         this.entries.delete(absPath);
-        void cur.watcher.close();
+        void cur.watcher.close().catch(() => {
+          /* 关闭失败不影响其余监听 */
+        });
       }
     };
   }
@@ -111,32 +129,78 @@ export class WatchManager {
     if (existing?.depth === depth) return existing;
     if (existing) void existing.close();
 
-    const watcher = chokidar.watch(root, {
-      ignoreInitial: true,
-      ignored: (path, stats) => designIgnored(root, depth, path, stats),
-      awaitWriteFinish: { stabilityThreshold: 80, pollInterval: 20 },
-      persistent: true,
+    let closed = false;
+    let current: FSWatcher | null = null;
+    let rebuildTimer: NodeJS.Timeout | null = null;
+    let readyResolve: () => void = () => {};
+    const ready = new Promise<void>((resolve) => {
+      readyResolve = resolve;
     });
-    const ready = new Promise<void>((resolve) => watcher.once('ready', () => resolve()));
-    const handle: DesignWatchEntry = {
-      depth,
-      ready,
-      close: async () => {
-        if (this.designs.get(root) === handle) this.designs.delete(root);
-        await watcher.close();
-      },
+    let readyDone = false;
+    const markReady = (): void => {
+      if (readyDone) return;
+      readyDone = true;
+      readyResolve();
     };
     const onDesignChange = (kind: DesignChangeKind, file: string): void => {
       if (DESIGN_EXT.has(extname(file).toLowerCase())) onChange(file, kind);
     };
+
+    const attach = (): void => {
+      const watcher = chokidar.watch(root, {
+        ignoreInitial: true,
+        ignored: (path, stats) => designIgnored(root, depth, path, stats),
+        awaitWriteFinish: { stabilityThreshold: 80, pollInterval: 20 },
+        persistent: true,
+      });
+      current = watcher;
+      watcher.once('ready', markReady);
+      watcher.on('add', (file) => onDesignChange('add', file));
+      // change 也订阅：改一份已存在的稿不会增删文件，但列表的时间戳得跟着走
+      watcher.on('change', (file) => onDesignChange('change', file));
+      watcher.on('unlink', (file) => onDesignChange('unlink', file));
+      // 目录消失：路径不是设计稿，按「列表变了」上报
+      watcher.on('unlinkDir', (dir) => onChange(dir, 'unlink'));
+      // error 必须挂监听；收到后记日志并重建（保留监听者，不再静默地永久停掉热重载）
+      watcher.on('error', (err) => {
+        if (closed) return;
+        this.log(`目录监听出错（${root}）：${err instanceof Error ? err.message : String(err)}，1s 后重建`);
+        if (current === watcher) current = null;
+        void watcher.close().catch(() => {
+          /* 旧实例关不掉也不影响重建 */
+        });
+        if (rebuildTimer !== null) return;
+        rebuildTimer = setTimeout(() => {
+          rebuildTimer = null;
+          if (!closed) attach();
+        }, 1000);
+        rebuildTimer.unref?.();
+      });
+    };
+    attach();
+
+    const handle: DesignWatchEntry = {
+      depth,
+      ready,
+      currentWatcher: () => current,
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        if (rebuildTimer !== null) {
+          clearTimeout(rebuildTimer);
+          rebuildTimer = null;
+        }
+        if (this.designs.get(root) === handle) this.designs.delete(root);
+        const watcher = current;
+        current = null;
+        if (watcher !== null) {
+          await watcher.close().catch(() => {
+            /* 关闭失败不影响其余 */
+          });
+        }
+      },
+    };
     this.designs.set(root, handle);
-    watcher.on('add', (file) => onDesignChange('add', file));
-    // change 也订阅：改一份已存在的稿不会增删文件，但列表的时间戳得跟着走
-    watcher.on('change', (file) => onDesignChange('change', file));
-    watcher.on('unlink', (file) => onDesignChange('unlink', file));
-    // 目录消失：路径不是设计稿，按「列表变了」上报
-    watcher.on('unlinkDir', (dir) => onChange(dir, 'unlink'));
-    watcher.on('error', () => void handle.close());
     return handle;
   }
 

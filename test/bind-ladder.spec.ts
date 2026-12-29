@@ -1,4 +1,5 @@
 import { createServer, type Server as HttpServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -61,6 +62,16 @@ async function occupy(port: number): Promise<NetServer> {
 }
 
 const bind = (opts: BindOptions): ReturnType<typeof bindWithFallback> => bindWithFallback(opts);
+
+/** host 模式真的会 listen 到该地址：测试要一个本机真实存在的非 loopback IPv4 */
+function localIpv4(): string {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const info of list ?? []) {
+      if (info.family === 'IPv4' && !info.internal) return info.address;
+    }
+  }
+  throw new Error('没有可用的非 loopback IPv4 地址来跑 host 绑定用例');
+}
 
 describe('端口阶梯', () => {
   it('默认端口与候选序：6033 → 6133 → 6233', () => {
@@ -133,8 +144,9 @@ describe('端口阶梯', () => {
     expect(res.access.requestedPort).toBe(p1);
   });
 
-  it('loopback 三连宿主都连不上 → 落 0.0.0.0 的第一个候选，且探测带 nonce', async () => {
+  it('loopback 三连宿主都连不上 → 兜底绑 WSL 网卡单 IP（bind:host），不再绑 0.0.0.0，且探测带 nonce', async () => {
     const [p1, p2, p3] = await freePorts(3);
+    const ip = localIpv4();
     const urls: string[] = [];
     const res = await bind({
       create,
@@ -142,19 +154,19 @@ describe('端口阶梯', () => {
       ports: [p1 as number, p2 as number, p3 as number],
       seams: {
         isWsl: () => true,
-        hostIpv4: () => '10.9.9.9',
+        hostIpv4: () => ip,
         report: async () => ({ excluded: [], bindable: { [String(p1)]: true, [String(p2)]: true, [String(p3)]: true } }),
-        // 只有绑 0.0.0.0 时宿主（经网卡地址）才连得上 —— 正是本机 2026-11-15 的实况
+        // 只有绑网卡地址时宿主才连得上 —— 正是本机 2026-11-15 的实况
         probe: async (url) => {
           urls.push(url);
-          return url.startsWith('http://10.9.9.9:');
+          return url.startsWith(`http://${ip}:`);
         },
       },
     });
     opened.push(res.server);
-    expect(res.endpoint).toMatchObject({ port: p1, bind: 'all', host: '0.0.0.0' });
-    expect(res.access.bind).toBe('all');
-    expect(res.access.url).toBe(`http://10.9.9.9:${String(p1)}/`);
+    expect(res.endpoint).toMatchObject({ port: p1, bind: 'host', host: ip });
+    expect(res.access.bind).toBe('host');
+    expect(res.access.url).toBe(`http://${ip}:${String(p1)}/`);
     expect(res.access.windows).toBe('ok');
     expect(res.access.attempts.map((a) => a.result)).toEqual([
       'windows-unreachable',
@@ -163,6 +175,19 @@ describe('端口阶梯', () => {
       'ok',
     ]);
     expect(urls.every((u) => u.includes('nonce=nonce-e'))).toBe(true);
+  });
+
+  it('非 WSL 的 auto 只有 loopback 候选：不会出现网卡/0.0.0.0 尝试', async () => {
+    const [p1] = await freePorts(1);
+    await occupy(p1 as number);
+    await expect(
+      bind({
+        create,
+        nonce: 'nonce-auto',
+        ports: [p1 as number],
+        seams: { isWsl: () => false, hostIpv4: () => localIpv4() },
+      }),
+    ).rejects.toThrow(/1 个候选全部失败/);
   });
 
   it('六个候选全灭：报错带完整尝试表', async () => {
@@ -175,6 +200,7 @@ describe('端口阶梯', () => {
         ports,
         seams: {
           isWsl: () => true,
+          hostIpv4: () => localIpv4(),
           report: async () => ({ excluded: [[p1 as number, p3 as number]], bindable: {} }),
           probe: async () => false,
         },

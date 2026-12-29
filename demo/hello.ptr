@@ -34,7 +34,7 @@
   "children": [
     {
       "type": "frame",
-      "id": "root",
+      "id": "demo",
       "name": "Demo",
       "x": 0,
       "y": 0,

@@ -32,6 +32,8 @@ paintress 是一个给 AI agent 用的界面设计工具。你在对话里说要
 
 新建的文件是 `.ptr`——同一套 JSON 设计稿的 paintress 风味。已有的 `.pen` 文件照样打开、编辑、渲染，区别只在扩展名。
 
+**第一次写入会重排整个文件。** 保存会把文档按解析后的形态重新序列化：键序按 schema 重排、缩进统一成两个空格，`x-paintress.updated_at` 也会刷新。所以手工排版或别的工具写出来的稿子，第一次改会看到整文件 diff，之后才是增量 diff。
+
 项目根下有两份文件保证整个项目一致。它们在**注册的项目根**（也就是你 watch 的目录，不是某张设计稿所在的子目录），注册项目时会自动创建，和设计稿一样**应该进版本库**；`paintress_project`（以及查看器返回的 `designSystem`）会给出确切路径，并报告任何会把设计系统拆开的嵌套副本：
 
 | 文件 | 装什么 |
@@ -72,7 +74,7 @@ paintress new <file> [--name n] [--width n] [--height n] [--fill c]
 paintress info <file>                                     文档摘要（画板带静态 x/y/w/h，自动尺寸可为 0）
 paintress convert <file.pen> [out.ptr] [--force]         把 .pen 转成 .ptr（源文件不动）
 paintress query <file> [--type t] [--name n|--regex]   条件查询节点
-paintress get <file> <id> [--depth n]                  读取节点子树（root 未占用时指文档根）
+paintress get <file> <id> [--depth n]                  读取节点子树（root 永远指文档根）
 paintress update <file> <id> '<patch-json>'            浅合并更新属性
 paintress insert <file> <parent> '<node-json>'         插入子节点
 paintress delete <file> <id>                           删除节点
@@ -113,7 +115,7 @@ paintress watch demo ./demo
 
 `paintress web` 是幂等的、且立刻返回：已经在跑就打印那个进程的 `pid` / `port` / `http`，没跑就拉起一个并把查看器窗口开在它上面。所以每次开始作画前无条件跑一遍都没问题——永远不会出现第二个实例；窗口由程序自己开在桌面浏览器里（`--foreground` 让进程占住终端、日志直接可见；要换端口/重启，用 `paintress stop`）。在 WSL 里窗口落在 Windows 的浏览器，不会是发行版里的那个浏览器。
 
-端口不是一个要背下来的常量：它在启动时**选好并报回来**。默认 `6033`；用不了就沿 `6033 → 6133 → 6233` 在 `127.0.0.1` 上跳级，三个都到不了宿主就改绑 `0.0.0.0` 再走一遍同样三个端口（共六个候选，第一个可用的胜出，全灭就带着完整尝试表报错）。WSL 里这条很重要：Windows 可能把端口划给 Hyper-V，此时 `localhost` 转发根本不会建立——发行版里一切正常，人在宿主浏览器里只看到「连接失败」；兜底会把 `http://<wsl-ip>:6033/` 交给你。`http` / `access.url` 字段是权威值：直接用它，不要自己拼。`--port` 钉死一个端口、绝不跳级（被占就是报错），`--bind loopback|all` 钉死绑定面。
+端口不是一个要背下来的常量：它在启动时**选好并报回来**。默认 `6033`；用不了就沿 `6033 → 6133 → 6233` 在 `127.0.0.1` 上跳级。WSL 里三个都到不了宿主时，再把同样三个端口改绑到 **WSL 网卡地址**（`access.bind: "host"`，共六个候选，第一个可用的胜出，全灭就带着完整尝试表报错）——auto 不会自己绑 `0.0.0.0`。WSL 里这条很重要：Windows 可能把端口划给 Hyper-V，此时 `localhost` 转发根本不会建立——发行版里一切正常，人在宿主浏览器里只看到「连接失败」；兜底会把 `http://<wsl-ip>:6033/` 交给你。`http` / `access.url` 字段是权威值：直接用它，不要自己拼。`--port` 钉死一个端口、绝不跳级（被占就是报错），`--bind loopback|all` 钉死绑定面；`--bind all` 才会绑 `0.0.0.0`，也是唯一把查看器暴露到局域网的方式（它没有鉴权）。
 
 agent 从 MCP 侧拿到同样的保证：`paintress_viewer` 确保查看器在跑并把当前项目注册进去，MCP server 还会在每次操作前再确认一遍——于是查看器是在第一次编辑之前就起来的，而不是等人开口。它的返回值里带着同一份 `url` / `access`，所以就算查看器落在了兜底端口上，agent 也会把人引到真正能打开的地址。
 
@@ -136,7 +138,7 @@ agent 从 MCP 侧拿到同样的保证：`paintress_viewer` 确保查看器在�
 - **组件**存在 `__components.ptr`；agent 复制一份进来用，不从零重画。
 - **字体**按 family 登记来源（`web` 的 CSS URL、项目内的 `css`/`file`、`system` 系统字体、或只存在于安装包的 `bundle`）；来源无法本地验证时还必须给设计期 `preview`。每次读取都会报告哪些 family 加载了、哪些用了替代。
 
-`paintress_preset seed`（默认 dry-run）一次补齐一套起步尺度——27 个 token、6 个 preset 组和两个网络字体。`audit` 找漂移，`establish` 从重复值里提 token，`adjust` 改动前先给影响面。
+`paintress_preset seed`（默认 dry-run）一次补齐一套起步尺度——27 个 token、6 个 preset 组和两个网络字体。`audit` 找漂移，`establish` 从重复值里提 token，`adjust` 改动前先给影响面。`__preset.ptr` 损坏不再连带卡死设计稿的读写（会降级为无预设并给出 warning）；用 `paintress preset seed <dir> --apply --force` 重建，它会先把坏文件改名为 `__preset.ptr.bak-<时间戳>`。
 
 写操作的回执只有 `changed`（这次动过的 token）；确实需要全量列表时传 `verbose: true`（MCP）或 `--verbose`（CLI），否则直接调 `list`。
 

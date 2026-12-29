@@ -1,4 +1,4 @@
-import { DocumentSchema, KNOWN_NODE_TYPES, VARIABLE_NAME } from '../schema/index.js';
+import { DocumentRootSchema, KNOWN_NODE_TYPES, VARIABLE_NAME, schemaForType, type PenDocument } from '../schema/index.js';
 import { PRESET_TYPE_LABEL, PROP_TOKEN_KIND, presetGroupsOf, type PresetGroup, type PresetType } from './presets.js';
 import { textFontGaps, type FontRegistry } from './fonts.js';
 import { collectIds } from './id.js';
@@ -29,6 +29,46 @@ export interface ValidateOptions {
   fontRegistry?: FontRegistry;
 }
 
+/** 节点 schema 问题（路径 + 消息） */
+export interface NodeSchemaIssue {
+  path: string;
+  message: string;
+}
+
+/**
+ * 单个节点（及其子树）的 schema 校验：已知类型走各自 schema；未知类型只要求 type/id 形状。
+ * 不是只校顶层：frame 等容器的 children 在 schema 里是 unknown[]，得逐层递归才看得出来。
+ */
+export function nodeSchemaIssues(node: unknown, basePath = ''): NodeSchemaIssue[] {
+  const at = (rel: string): string => (basePath === '' ? rel : `${basePath}/${rel}`).replace(/^\/+|\/+$/g, '');
+  if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+    return [{ path: at('') || '<node>', message: '节点必须是对象' }];
+  }
+  const rec = node as Record<string, unknown>;
+  const type = rec['type'];
+  if (typeof type !== 'string' || type === '') {
+    return [{ path: at('') || '<node>', message: '节点缺少 type 字段' }];
+  }
+  const issues: NodeSchemaIssue[] = [];
+  const parsed = schemaForType(type).safeParse(rec);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      const rel = issue.path.length > 0 ? issue.path.map(String).join('/') : '';
+      issues.push({
+        path: at(rel) || at('') || '<node>',
+        message: `${type}: ${issue.message}`,
+      });
+    }
+  }
+  const kids = rec['children'];
+  if (Array.isArray(kids)) {
+    for (let i = 0; i < kids.length; i++) {
+      issues.push(...nodeSchemaIssues(kids[i], at(`children/${i}`)));
+    }
+  }
+  return issues;
+}
+
 /** 一个属性值里出现的所有 `$token` 引用（结构化填充、数组、逐边对象都要覆盖） */
 function refsIn(value: unknown, out: string[] = []): string[] {
   if (typeof value === 'string') {
@@ -41,12 +81,12 @@ function refsIn(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-/** 结构校验（schema）+ 语义校验（重复 id、悬空 ref、未知类型、未解析变量） */
+/** 结构校验（schema，整棵树逐节点）+ 语义校验（重复 id、悬空 ref、未知类型、未解析变量） */
 export function validateDoc(input: unknown, opts: ValidateOptions = {}): ValidationResult {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
 
-  const parsed = DocumentSchema.safeParse(input);
+  const parsed = DocumentRootSchema.safeParse(input);
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {
       errors.push({
@@ -57,21 +97,30 @@ export function validateDoc(input: unknown, opts: ValidateOptions = {}): Validat
     }
     return { ok: false, errors, warnings };
   }
-  const doc = parsed.data;
+  // SAFETY: DocumentRootSchema 只校验根形状（children 为数组）；各节点结构由下面的 nodeSchemaIssues 逐节点校验
+  const doc = parsed.data as unknown as PenDocument;
+
+  // 节点结构：整棵树逐节点跳过（已知类型走各自 schema；未知类型宽松兜底）——非法就是 error，阻断写入
+  for (let i = 0; i < doc.children.length; i++) {
+    for (const issue of nodeSchemaIssues(doc.children[i], `children/${i}`)) {
+      errors.push({ level: 'error', path: issue.path, message: issue.message });
+    }
+  }
+
   // 与渲染同一优先级：项目组打底、文档内组覆盖；否则同文档组会被误报成悬空引用
   const presetGroups = { ...(opts.presetGroups ?? {}), ...presetGroupsOf(doc) };
   const presetKinds = opts.presetKinds ?? {};
 
-  // 重复 id
+  // 重复 id：error（写路径会拒绝落盘；读路径仍可看）
   const allIds = collectIds(doc.children);
   const seen = new Set<string>();
-  const dup = new Set<string>();
+  const dupCount = new Map<string, number>();
   for (const id of allIds) {
-    if (seen.has(id)) dup.add(id);
+    if (seen.has(id)) dupCount.set(id, (dupCount.get(id) ?? 1) + 1);
     seen.add(id);
   }
-  for (const id of dup) {
-    warnings.push({ level: 'warning', path: `<id:${id}>`, message: 'id 重复' });
+  for (const [id, count] of dupCount) {
+    errors.push({ level: 'error', path: `<id:${id}>`, message: `id 重复：${id}（出现 ${count} 次）` });
   }
 
   // 悬空 ref 与未知节点类型
@@ -82,6 +131,9 @@ export function validateDoc(input: unknown, opts: ValidateOptions = {}): Validat
       const rec = node as Record<string, unknown>;
       const type = rec['type'];
       const here = `${path}/${i}`;
+      if (rec['id'] === 'root') {
+        errors.push({ level: 'error', path: here, message: 'id 不能是保留字 root（它永远指文档根）' });
+      }
       if (typeof type === 'string' && !KNOWN_NODE_TYPES.includes(type as (typeof KNOWN_NODE_TYPES)[number])) {
         warnings.push({ level: 'warning', path: here, message: `未知节点类型 "${type}"，已原样保留` });
       }

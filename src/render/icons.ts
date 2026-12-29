@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Warnings } from './vars.js';
 
 /**
@@ -27,15 +27,30 @@ function toKebab(name: string): string {
   return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
 }
 
+/** 图标名只允许字母数字与连字符（文件名白名单，顺带挡住路径分隔符与 `..`） */
+const ICON_NAME = /^[a-z0-9][a-z0-9-]*$/i;
+
 /** 取图标 SVG（已剥离许可注释）；不可用返回 null */
-export function getLucideIcon(name: string, warnings: Warnings): string | null {  if (cache.has(name)) return cache.get(name) ?? null;
+export function getLucideIcon(name: string, warnings: Warnings): string | null {
+  // 名字来自设计稿（数据，不可信）：先过白名单，再断言解析结果仍在 icons 目录内
+  if (!ICON_NAME.test(name)) {
+    warnings.push(`图标名不合法 "${name}"（只允许字母、数字与连字符），渲染为占位框`);
+    return null;
+  }
+  if (cache.has(name)) return cache.get(name) ?? null;
   let result: string | null = null;
   const dir = resolveIconsDir();
   if (dir === null) {
     warnings.push('lucide-static 未安装，图标渲染为占位框');
   } else {
+    const file = resolve(dir, `${toKebab(name)}.svg`);
+    const rel = relative(dir, file);
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+      warnings.push(`图标名不合法 "${name}"，渲染为占位框`);
+      return null;
+    }
     try {
-      const raw = readFileSync(join(dir, `${toKebab(name)}.svg`), 'utf8');
+      const raw = readFileSync(file, 'utf8');
       // 剥离文件头许可注释（<!-- ... -->）
       result = raw.replace(/^<!--[\s\S]*?-->\s*/, '').trim();
     } catch {

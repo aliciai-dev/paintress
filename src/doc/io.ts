@@ -1,7 +1,12 @@
-import { readFileSync, writeFileSync, renameSync, copyFileSync, statSync, mkdirSync, linkSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync,
+  statSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { VERSION } from '../shared/version.js';
-import { basename, dirname, join } from 'node:path';
-import { DocumentSchema, X_PAINTRESS_KEY, PTR_SPEC_VERSION, type PenDocument } from '../schema/index.js';
+import { basename, dirname, join, resolve } from 'node:path';
+import { DocumentRootSchema, X_PAINTRESS_KEY, PTR_SPEC_VERSION, type PenDocument } from '../schema/index.js';
 import { validateDoc, type ValidationResult } from './validate.js';
 
 export type DocFlavor = 'pen' | 'ptr';
@@ -89,7 +94,16 @@ export function loadDoc(path: string): LoadedDoc {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`文档根必须是对象：${path}`);
   }
-  const doc = DocumentSchema.parse(raw);
+  const root = DocumentRootSchema.safeParse(raw);
+  if (!root.success) {
+    const lines = root.error.issues.map((issue) => {
+      const where = issue.path.length > 0 ? issue.path.map(String).join('/') : '<root>';
+      return `  ${where}: ${issue.message}`;
+    });
+    throw new Error(`文档结构不合法（${path}）：\n${lines.join('\n')}`);
+  }
+  // SAFETY: 根形状已过 DocumentRootSchema；节点级结构违规不阻断读取，记入 validation.errors，写路径会拦（S2）
+  const doc = root.data as unknown as PenDocument;
   const mtimeMs = statSync(path).mtimeMs;
   return {
     doc,
@@ -104,10 +118,77 @@ export interface SaveOptions {
   expectedMtimeMs?: number;
   /** 只创建新文件：目标已存在时拒绝（用于 paintress_new 的跨进程覆盖保护） */
   createOnly?: boolean;
-  /** 备份目录；默认 /tmp/ptr-backup-<epoch> */
+  /** 备份目录；默认 PAINTRESS_HOME/backups/<时间戳>/<路径 hash> */
   backupDir?: string;
   /** 覆盖默认风味推断（如另存为 .ptr） */
   flavor?: DocFlavor;
+  /** 备份失败等非致命问题（不阻断写入，但不静默吞掉） */
+  warn?: (message: string) => void;
+}
+
+/** 备份根目录：跟 PAINTRESS_HOME 走（默认 ~/.paintress），不再用会重启丢失且同名互盖的 /tmp */
+export function backupRoot(): string {
+  return join(process.env['PAINTRESS_HOME'] ?? join(homedir(), '.paintress'), 'backups');
+}
+
+/** 备份保留份数：最多留最近 200 次保存的备份目录（D10） */
+export const BACKUP_KEEP = 200;
+
+/** 时间戳目录名：yyyyMMdd-HHmmss-SSS（字典序即时间序） */
+function backupStamp(now: Date): string {
+  const p = (n: number, w = 2): string => String(n).padStart(w, '0');
+  return `${now.getUTCFullYear()}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}-${p(now.getUTCHours())}${p(now.getUTCMinutes())}${p(now.getUTCSeconds())}-${p(now.getUTCMilliseconds(), 3)}`;
+}
+
+/** 同一路径稳定哈希：不同目录的同名文件（home.ptr）不再互相覆盖备份 */
+function pathHash(path: string): string {
+  return createHash('sha1').update(resolve(path)).digest('hex').slice(0, 8);
+}
+
+/** 按保留份数清理最旧的备份目录（尽力而为；失败不影响写入） */
+function pruneBackups(root: string, keep: number): void {
+  try {
+    const dirs = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    if (dirs.length <= keep) return;
+    for (const old of dirs.slice(0, dirs.length - keep)) {
+      rmSync(join(root, old), { recursive: true, force: true });
+    }
+  } catch {
+    /* 清理失败不影响写入 */
+  }
+}
+
+/** 写入临时文件并 fsync：断电/崩溃后 rename 出来的文件不会是半条 */
+function writeTempFsync(tmp: string, text: string): void {
+  const fd = openSync(tmp, 'w');
+  try {
+    writeSync(fd, text, null, 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** rename 后对父目录 fsync（尽力而为；Windows 上打不开目录就忽略） */
+function fsyncDir(dir: string): void {
+  let fd: number | null = null;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch {
+    /* 尽力而为 */
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /**
@@ -138,19 +219,30 @@ export function saveDoc(path: string, doc: PenDocument, opts: SaveOptions = {}):
     };
   }
 
-  // 备份已存在的目标
+  // 备份已存在的目标：备份失败不阻断写入，但必须告知调用方（不再静默吞掉）
   try {
     statSync(path);
-    const dir = opts.backupDir ?? `/tmp/ptr-backup-${Math.floor(Date.now() / 1000)}`;
+    const root = backupRoot();
+    const dir = opts.backupDir ?? join(root, backupStamp(new Date()), pathHash(path));
     mkdirSync(dir, { recursive: true });
     copyFileSync(path, join(dir, basename(path)));
-  } catch {
-    // 目标不存在（新建），无需备份；备份失败不阻断写入
+    if (opts.backupDir === undefined) pruneBackups(root, BACKUP_KEEP);
+  } catch (cause) {
+    // 目标不存在（新建）不需要备份；区分两者：stat 失败就是新建，其余算备份失败
+    let exists = false;
+    try {
+      exists = statSync(path).isFile();
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      opts.warn?.(`写前备份失败（${path}）：${cause instanceof Error ? cause.message : String(cause)}`);
+    }
   }
 
   const text = JSON.stringify(out, null, 2);
   const tmp = join(dirname(path), `.${basename(path)}.tmp-${process.pid}`);
-  writeFileSync(tmp, text, 'utf8');
+  writeTempFsync(tmp, text);
   if (opts.createOnly) {
     // link(2) 原子创建：即使另一个进程恰好在 existsSync 之后写入，也不会覆盖它。
     // 临时文件与目标同目录，文件系统支持硬链接；不先 touch 目标，避免留下空文件。
@@ -170,6 +262,7 @@ export function saveDoc(path: string, doc: PenDocument, opts: SaveOptions = {}):
     unlinkSync(tmp);
   } else {
     renameSync(tmp, path);
+    fsyncDir(dirname(path));
   }
   return statSync(path).mtimeMs;
 }

@@ -168,3 +168,18 @@
 - **后果**：`index.d.ts` 约 105 KB（gzip 13 KB）；**新增/改动导出 schema 必须带输出类型标注**，否则 `pnpm build`（走 tsc 的声明生成）报 TS7056 —— `pnpm check` 是 `noEmit`，抓不到这条；`UnknownNode.type: string` 使 `node.type === 'text'` 的收窄仍保留 UnknownNode 分支（与旧推断行为一致，消费方需断言）。
 - **证据**：`src/schema/typed.ts`、`tsdown.config.ts`、`scripts/verify-package.mjs`；`.agents/implementations/2026-11-15_1539_dts-debt.md`。
 - **日期**：2026-11-15
+
+### D-014 — 1.0 前的安全与正确性收口（8 项 + 顺手三项）
+
+- **背景**（2026-12-30 调研）：0.11.0 上复现了渲染页注入（图标名读任意 `*.svg` 并内联、`<style>` 未转义）、节点 schema 被 unknown 兜底吞掉、重复 id 与保留字 `root` 寻址不一致、`/files` 任意文件外发、`--bind auto` 静默升 `0.0.0.0`、`/api/marks` 与 `/api/fonts` 漏 CSRF 门槛、watcher 无 error 监听会打死 daemon、shutdown 可能抱锁挂死、备份在 `/tmp` 无 fsync、预设文件一坏全废、CI 不查 ui 类型。规格 `specs/按建议的8项全修的方案出spec.md`。
+- **决定**：
+  1. **渲染页零脚本**：iframe 只留 `allow-same-origin`；`renderDocument` 不再输出 `<script>`（字体改声明式 `<link>`，探针家族清单进 `<meta name="paintress-fonts">`）；字体探针移到父页面并带 `x-paintress` 回写；`/render*` 带 CSP（embed `script-src 'none'`，直接访问只放行一次性 nonce 脚本）；图标名白名单 + 路径 containment；`<style>` 插值统一转义。
+  2. **写严读松**：unknown union 分支互斥；`validate` 对整棵树逐节点报 error（重复 id、`id:'root'` 升 error）；`loadDoc` 只在根形状坏掉时抛错（带路径），节点级违规进 `validation.errors`；`update`/`insert` 按节点 schema（含子树）校验。
+  3. `insert` 递归补齐/重排冲突子树 id 并返回 `{ id, renamed }`；`remove` 按索引节点引用删除；`root` 永远指文档根（节点 id 不可用，`demo/hello.ptr` 画板改名 `demo`）。
+  4. `/files` 只放行位图 + svg + 字体白名单且拒绝隐藏段，带 `nosniff`、svg 带 `CSP: sandbox`；`--bind auto` 的 WSL 兜底改绑网卡单 IP（`access.bind: 'host'`），`--bind all` 才绑 `0.0.0.0`（**修订 D-012 的阶梯**）；`POST/DELETE /api/marks`、`POST /api/fonts` 要 `x-paintress: 1`。
+  5. daemon 韧性：watcher `error` 只记日志（目录监听出错 1s 后重建）；进程级 `uncaughtException`/`unhandledRejection` → 记日志 → 优雅 shutdown → 2s 强退；shutdown `try/finally` 释锁 + socket/http 关闭 2s 超时。
+  6. 备份落 `PAINTRESS_HOME/backups/<时间戳>/<路径 hash>/<basename>`、保留最近 200 份、临时文件 `fsync` 后 rename、备份失败以 warning 冒泡；预设损坏时设计稿读写降级为无预设 + warning，预设命令报带文件名与重建指引的错，`preset seed --apply --force` 把坏文件改名 `.bak-<时间戳>` 后重建。
+  7. CI 加 `pnpm --dir ui typecheck`。
+- **后果**：`paintress_insert` 响应由字符串变 `{ id, renamed }`；重复 id / 坏字段从 warning 升 error（写路径拒写，读仍可看）；节点 id `root` 被保留；`AccessInfo.bind` 多 `'host'`；README 写明首次写入会重排整个文件。
+- **证据**：`specs/按建议的8项全修的方案出spec.md`、本轮变更记录。
+- **日期**：2026-12-30

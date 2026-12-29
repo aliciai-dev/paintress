@@ -590,4 +590,17 @@ browserDescribe('查看器交互（真实浏览器）', () => {
       await page.close();
     }
   });
+
+  it('iframe 只留 allow-same-origin（不再允许脚本）；字体探针在父页面出徽章', async () => {
+    const page = await openViewer();
+    try {
+      expect(await page.locator('.preview').getAttribute('sandbox')).toBe('allow-same-origin');
+      const badge = page.locator('.badge', { hasText: /字体|Fonts/ });
+      await badge.waitFor({ timeout: 8000 });
+      const title = await badge.getAttribute('title');
+      expect(title).toMatch(/字体|fonts/i);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
 });

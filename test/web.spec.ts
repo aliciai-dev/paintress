@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startDaemon, type DaemonHandle } from '../src/web/daemon.js';
 import { sendRequest, attachPersistent, isDaemonRunning } from '../src/web/client.js';
-import { deriveProjectName, safeJoin, sanitizeProjectName } from '../src/web/paths.js';
+import { connect } from 'node:net';
+import { deriveProjectName, safeJoin, sanitizeProjectName, socketPath } from '../src/web/paths.js';
 import { DEFAULT_DEPTH, MAX_DEPTH, Registry } from '../src/web/registry.js';
 
 const PROJECT = 'test-proj';
@@ -231,22 +232,28 @@ describe('HTTP 路由', () => {
     expect(html.includes('id="root"') || html.includes(PROJECT)).toBe(true);
   });
 
-  it('GET /render/:project/* 直接访问：含 data-node-id、base href、自刷新脚本', async () => {
+  it('GET /render/:project/* 直接访问：含 data-node-id、base href、自刷新脚本（带 nonce 与 CSP）', async () => {
     const res = await fetch(`${baseUrl}/render/${PROJECT}/design.pen`);
     const html = await res.text();
     expect(res.status).toBe(200);
     expect(html).toContain('data-node-id="title"');
     expect(html).toContain(`<base href="/files/${PROJECT}/">`);
     expect(html).toContain('EventSource'); // 直接访问保留热重载
+    expect(html).toMatch(/<script nonce="[^"]+">/);
+    expect(res.headers.get('content-security-policy')).toMatch(/script-src 'nonce-[^']+'/);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
   });
 
-  it('GET /render/:project/*?embed=1：iframe 模式不含自刷新脚本', async () => {
+  it('GET /render/:project/*?embed=1：iframe 模式正文零脚本、CSP 禁脚本、家族清单进 meta', async () => {
     const res = await fetch(`${baseUrl}/render/${PROJECT}/design.pen?embed=1`);
     const html = await res.text();
     expect(res.status).toBe(200);
     expect(html).toContain('data-node-id="title"');
     expect(html).toContain(`<base href="/files/${PROJECT}/">`);
     expect(html).not.toContain('EventSource'); // 由父页面订阅 SSE
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('PAINTRESS_FONT_URL');
+    expect(res.headers.get('content-security-policy')).toContain("script-src 'none'");
   });
 
   it('项目 key 带 `/`：路径按最长前缀解析，访问不需要 %2F 转义', async () => {
@@ -265,18 +272,53 @@ describe('HTTP 路由', () => {
       expect(html).toContain('data-node-id="title"');
       expect(html).toContain('<base href="/files/org/proj/">');
 
-      const asset = await fetch(`${baseUrl}/files/org/proj/design.pen`);
-      expect(asset.status).toBe(200);
+      // 白名单只放资源（D6）：图片能取，设计稿本身不能走 /files
+      writeFileSync(join(projectDir, 'asset.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      expect((await fetch(`${baseUrl}/files/org/proj/asset.png`)).status).toBe(200);
+      expect((await fetch(`${baseUrl}/files/org/proj/design.pen`)).status).toBe(404);
     } finally {
       await sendRequest({ kind: 'unwatch', project: 'org/proj' });
     }
   });
 
-  it('GET /files/:project/* 提供项目静态资源', async () => {
+  it('GET /files/:project/* 提供项目静态资源（白名单 + nosniff）', async () => {
     writeFileSync(join(projectDir, 'dot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     const res = await fetch(`${baseUrl}/files/${PROJECT}/dot.png`);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
+  it('/files 白名单：隐藏文件与非资源扩展名一律 404，svg 带 CSP sandbox', async () => {
+    mkdirSync(join(projectDir, '.secret'), { recursive: true });
+    writeFileSync(join(projectDir, '.env'), 'SECRET=1\n');
+    writeFileSync(join(projectDir, 'page.html'), '<script>alert(1)</script>');
+    writeFileSync(join(projectDir, '.secret', 'x.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(projectDir, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    expect((await fetch(`${baseUrl}/files/${PROJECT}/.env`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/files/${PROJECT}/page.html`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/files/${PROJECT}/.secret/x.png`)).status).toBe(404);
+    const svg = await fetch(`${baseUrl}/files/${PROJECT}/icon.svg`);
+    expect(svg.status).toBe(200);
+    expect(svg.headers.get('content-type')).toBe('image/svg+xml');
+    expect(svg.headers.get('content-security-policy')).toBe('sandbox');
+  });
+
+  it('POST /api/marks、DELETE /api/marks、POST /api/fonts 缺 x-paintress 头 → 403', async () => {
+    const post = await fetch(`${baseUrl}/api/marks`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ project: PROJECT, nodeId: 'title' }),
+    });
+    expect(post.status).toBe(403);
+    const del = await fetch(`${baseUrl}/api/marks?project=${PROJECT}`, { method: 'DELETE' });
+    expect(del.status).toBe(403);
+    const fonts = await fetch(`${baseUrl}/api/fonts?project=${PROJECT}&path=design.pen`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ checked: [], missing: [] }),
+    });
+    expect(fonts.status).toBe(403);
   });
 
   it('未知前端路径回退 SPA（200，由前端渲染 404）', async () => {
@@ -311,6 +353,24 @@ describe('关停契约', () => {
     expect(daemon.pid).toBeGreaterThan(0);
     baseUrl = `http://127.0.0.1:${daemon.port}`;
   }, 15_000);
+
+  it('控制面 socket 挂着不读：关停仍在 2s 超时内完成并释放锁', async () => {
+    await daemon.close();
+    const d = await startDaemon({ port: 0, idleTimeoutMs: 10 * 60_000, idleCheckMs: 50, quiet: true });
+    const sock = connect(socketPath());
+    await new Promise<void>((resolve, reject) => {
+      sock.once('connect', () => resolve());
+      sock.once('error', reject);
+    });
+    const started = Date.now();
+    await d.close();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(4000);
+    expect(isDaemonRunning()).toBe(false);
+    sock.destroy();
+    daemon = await startDaemon({ port: 0, quiet: true });
+    baseUrl = `http://127.0.0.1:${daemon.port}`;
+  }, 20_000);
 });
 
 describe('纯函数', () => {
@@ -520,7 +580,7 @@ describe('会话标记（marks API）', () => {
   const post = async (body: Record<string, unknown>): Promise<Response> =>
     fetch(`${baseUrl}/api/marks`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-paintress': '1' },
       body: JSON.stringify(body),
     });
 
@@ -596,7 +656,10 @@ describe('会话标记（marks API）', () => {
   });
 
   it('DELETE 清空该项目的标记', async () => {
-    const res = await fetch(`${baseUrl}/api/marks?project=${PROJECT}`, { method: 'DELETE' });
+    const res = await fetch(`${baseUrl}/api/marks?project=${PROJECT}`, {
+      method: 'DELETE',
+      headers: { 'x-paintress': '1' },
+    });
     const body = (await res.json()) as { ok: boolean; cleared: number };
     expect(body.ok).toBe(true);
     expect(body.cleared).toBeGreaterThan(0);

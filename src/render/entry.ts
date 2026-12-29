@@ -29,24 +29,67 @@ export interface RenderOptions {
   transparent?: boolean;
   /** 字体计划：URL 由调用方给（查看器 /files，截图 file://） */
   fonts?: FontPlan;
-  /** 注入字体可用性探针脚本（查看器用；静态导出不开） */
+  /** 输出字体可用性探针要用的 family 清单 `<meta name="paintress-fonts">`（查看器父页面读它；静态导出不开） */
   probeFonts?: boolean;
+}
+
+/** CSS 十六进制转义（在字符串与标识符里都合法；尾部空格是该转义的终止符） */
+function cssHex(ch: string): string {
+  return `\\${(ch.codePointAt(0) ?? 0).toString(16)} `;
+}
+
+/** CSS 双引号字符串字面量：转义反斜杠、引号、尖括号与控制字符（防 `</style>` 提前闭合） */
+function cssString(value: string): string {
+  let out = '"';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === '\\' || ch === '"') out += `\\${ch}`;
+    else if (ch === '<' || ch === '>' || ch === '&' || code < 0x20 || code === 0x7f) out += cssHex(ch);
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
+/** 允许原样输出的 font-family 名：简单标识符（含 vendor 前缀）；其余（空格、冒号、非常规字符）加引号 */
+const SAFE_FAMILY = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
+
+/** 拼安全 CSS font-family 列表：逐个名字重新编码，不信任调用方拼好的栈 */
+function cssFontStack(stack: string, previews?: Record<string, string>): string {
+  const effective = previews === undefined ? stack : stackWithPreviews(stack, previews);
+  return splitFontStack(effective)
+    .map((family) => (SAFE_FAMILY.test(family) ? family : cssString(family)))
+    .join(', ');
+}
+
+/** 度量覆盖值只接受数字/百分号/常见十六进制单位字符，其余丢弃 */
+function metricCssValue(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const text = raw.trim();
+  return /^[0-9A-Za-z.%+-]+$/.test(text) ? text : undefined;
 }
 
 function metricsCss(metrics: FontMetrics | undefined): string {
   if (metrics === undefined) return '';
   const parts: string[] = [];
-  if (metrics.sizeAdjust !== undefined) parts.push(`size-adjust:${metrics.sizeAdjust}`);
-  if (metrics.ascentOverride !== undefined) parts.push(`ascent-override:${metrics.ascentOverride}`);
-  if (metrics.descentOverride !== undefined) parts.push(`descent-override:${metrics.descentOverride}`);
-  if (metrics.lineGapOverride !== undefined) parts.push(`line-gap-override:${metrics.lineGapOverride}`);
+  for (const [prop, raw] of [
+    ['size-adjust', metrics.sizeAdjust],
+    ['ascent-override', metrics.ascentOverride],
+    ['descent-override', metrics.descentOverride],
+    ['line-gap-override', metrics.lineGapOverride],
+  ] as const) {
+    const value = metricCssValue(raw);
+    if (value !== undefined) parts.push(`${prop}:${value}`);
+  }
   return parts.length > 0 ? `${parts.join(';')};` : '';
 }
 
 function faceCss(face: FontPlan['faces'][number]): string {
-  const src = face.src.startsWith('local(') ? face.src : `url("${face.src}")`;
-  const format = face.format !== undefined ? ` format("${face.format}")` : '';
-  return `@font-face{font-family:${JSON.stringify(face.family)};src:${src}${format};${metricsCss(face.metrics)}}`;
+  const local = face.src.startsWith('local(') && face.src.endsWith(')');
+  const src = local
+    ? `local(${cssString(face.src.slice('local('.length, -1).replace(/^["']|[\"']$/g, ''))})`
+    : `url(${cssString(face.src)})`;
+  const format = face.format !== undefined ? ` format(${cssString(face.format)})` : '';
+  return `@font-face{font-family:${cssString(face.family)};src:${src}${format};${metricsCss(face.metrics)}}`;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -74,55 +117,6 @@ function collectProbeFamilies(nodes: PenNode[], plan: FontPlan | undefined): str
   };
   walk(nodes);
   return [...set];
-}
-
-/**
- * 字体 CSS 异步加载：外链样式表会阻塞 load（测试与首屏都不该等 CDN），
- * 于是用脚本注入；`window.__paintressFontsReady` 给自己人（探针 / 截图）一个等待点。
- */
-function fontLoaderScript(links: string[]): string {
-  if (links.length === 0) return '';
-  return [
-    '<script>',
-    '(function(){',
-    `var hrefs=${JSON.stringify(links).replace(/</g, '\\u003c')};`,
-    'var loads=hrefs.map(function(href){return new Promise(function(resolve){',
-    'var l=document.createElement("link");l.rel="stylesheet";l.href=href;l.onload=resolve;l.onerror=resolve;document.head.appendChild(l);',
-    '});});',
-    'window.__paintressFontsReady=Promise.all(loads).then(function(){',
-    'return document.fonts&&document.fonts.ready?document.fonts.ready:null;});',
-    '})();',
-    '</script>',
-  ].join('\n');
-}
-
-/**
- * 字体可用性探针（宽度法）：`document.fonts.check()` 对缺失的系统字体也返回 true，
- * 只有「候选 family 与缺失基线的宽度是否相同」能区分。
- */
-function probeScript(families: string[]): string {
-  if (families.length === 0) return '';
-  const payload = JSON.stringify(families).replace(/</g, '\\u003c').replace(/[\u2028\u2029]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16));
-  return [
-    '<script type="application/json" id="ptr-fonts">',
-    payload,
-    '</script>',
-    '<script>',
-    '(function(){',
-    'var el=document.getElementById("ptr-fonts");if(!el||window.parent===window)return;',
-    'var families=[];try{families=JSON.parse(el.textContent||"[]")}catch(e){return}',
-    'if(!families.length)return;',
-    'var c=document.createElement("canvas").getContext("2d");',
-    'var text="漢字Abc123 光伴";',
-    'function w(f,b){c.font=\'32px "\'+f+\'", \'+b;return c.measureText(text).width}',
-    'function missing(){var sb=w("__paintress_missing__","serif"),mb=w("__paintress_missing__","monospace");',
-    'var out=[];for(var i=0;i<families.length;i++){var f=families[i];',
-    'if(Math.abs(w(f,"serif")-sb)<0.5&&Math.abs(w(f,"monospace")-mb)<0.5)out.push(f)}return out}',
-    'function send(){var m=missing();var data={type:"paintress-fonts",checked:families,missing:m};window.parent.postMessage(data,"*");if(window.PAINTRESS_FONT_URL){fetch(window.PAINTRESS_FONT_URL,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({checked:families,missing:m})}).catch(function(){})}}',
-    'Promise.resolve(window.__paintressFontsReady).then(function(){setTimeout(send,50)});',
-    '})();',
-    '</script>',
-  ].join('\n');
 }
 
 interface PreparedRender {
@@ -170,10 +164,17 @@ export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): Rend
   const body = renderTree(withPresets, vars, warnings, { previews: opts.fonts?.previews ?? {} });
 
   // 字体：URL 由调用方给（daemon/screenshot 的 planFonts 会把内置 Inter + Noto Sans SC 带上）
-  const links = [...new Set(opts.fonts?.links ?? [])];
-  const defaultStack = stackWithPreviews(opts.fonts?.defaultStack ?? BUILTIN_FONT_STACK, opts.fonts?.previews ?? {});
+  // 渲染页本身不含任何脚本（S1）：字体用声明式 <link>，探针要的 family 清单放进 <meta>，由父页面读走
+  const links = [...new Set(opts.fonts?.links ?? [])].map(
+    (href) => `<link rel="stylesheet" href="${escapeAttr(href)}">`,
+  );
+  const defaultStack = cssFontStack(opts.fonts?.defaultStack ?? BUILTIN_FONT_STACK, opts.fonts?.previews ?? {});
   const faces = (opts.fonts?.faces ?? []).map(faceCss);
-  const probe = opts.probeFonts === true ? probeScript(collectProbeFamilies(withPresets, opts.fonts)) : '';
+  const probeFamilies = opts.probeFonts === true ? collectProbeFamilies(withPresets, opts.fonts) : [];
+  const probeMeta =
+    probeFamilies.length > 0
+      ? `<meta name="paintress-fonts" content="${escapeAttr(JSON.stringify(probeFamilies))}">`
+      : '';
 
   const html = [
     '<!DOCTYPE html>',
@@ -181,6 +182,8 @@ export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): Rend
     '<head>',
     '<meta charset="utf-8">',
     `<title>${escapeAttr(title)}</title>`,
+    ...links,
+    probeMeta,
     '<style>',
     '* { box-sizing: border-box; margin: 0; padding: 0; }',
     `body { margin: 0; background: ${opts.transparent === true ? 'transparent' : '#ffffff'}; }`,
@@ -192,8 +195,6 @@ export function renderDocument(doc: PenDocument, opts: RenderOptions = {}): Rend
     `<div class="ptr-canvas" style="width:${canvas.width}px;height:${canvas.height}px">`,
     body,
     '</div>',
-    fontLoaderScript(links),
-    probe,
     '</body>',
     '</html>',
     '',

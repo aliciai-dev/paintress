@@ -51,6 +51,7 @@
 | `path` 节点的渐变 / 图像填充 | `path` 只把纯色画进 SVG，其余填充在 SVG 底下看得见而形状本身是黑的（`src/render/html.ts#renderNode` 的 `case 'path'`） | 形状与填充分在两层：要让渐变进形状得用 `clipPath` + `foreignObject` 或 `mask`，属结构性改动；环形/弧形的同类问题已按 mask 路线修掉（2026-12-02） | 真实稿用 `path` 画图标底板或曲线装饰，且填充不是纯色 |
 | 逐边描边宽度 + outer/center | 四边不同线宽且 `strokeAlignment` 非 inner（`src/render/style.ts#strokeToCss`） | CSS outline 不支持逐边；现在退回 border + 警告 | 真实稿出现该组合 |
 | 网格渐变精度 | 多层径向渐变只是近似，不是严格双线性 mesh；`points` 控制点仍按均匀网格处理（`src/render/style.ts#meshLayers`） | 精确 mesh 需要独立渲染后端；当前近似在大色块上够用 | 设计稿依赖网格控制点，或渐变色带明显穿帮 |
+| 画板的静态包围盒不套自身 theme | `boardBoxes` 用根解析器，`renderTree` 按画板自身 `theme` 作用域；主题化宽高时 `doc_info.boards` 与浏览器实际尺寸可能不同 | 要让静态盒计算与节点渲染共享主题作用域，并核对截图裁切 | 出现主题化宽高的画板，且按 board 截图/排矩阵对不上 |
 
 ### 查看器
 

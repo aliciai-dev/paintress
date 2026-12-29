@@ -437,9 +437,15 @@ export const KNOWN_NODE_TYPES = [
 
 export type KnownNodeType = (typeof KNOWN_NODE_TYPES)[number];
 
-/** 未知节点类型：宽松兜底（保留透传语义）。 */
+/** 已知节点类型集合：unknown 兜底必须与之互斥，否则 union 会把已知类型的 schema 错误吞掉（S2） */
+const KNOWN_TYPE_SET: ReadonlySet<string> = new Set(KNOWN_NODE_TYPES);
+
+/** 未知节点类型：宽松兜底（保留透传语义）；只接不在 KNOWN_NODE_TYPES 里的 type */
 const unknownObject = z
-  .object({ type: z.string(), id: z.string().optional() })
+  .object({
+    type: z.string().refine((t) => !KNOWN_TYPE_SET.has(t), { message: '已知节点类型不落入兜底分支' }),
+    id: z.string().optional(),
+  })
   .passthrough();
 
 export const UnknownNodeSchema: TypedObject<UnknownNode> = unknownObject;
