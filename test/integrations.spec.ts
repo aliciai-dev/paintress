@@ -239,6 +239,15 @@ describe('TOML（只追加，不改写）', () => {
     expect(other.status).toBe('update');
   });
 
+  it('根级内联 mcp_servers 没有 paintress 时不能误报 noop，必须明确失败并给手工合并提示', () => {
+    for (const text of ['mcp_servers = {}\n', 'mcp_servers = { other = 1 }\n']) {
+      const plan = planJsonMerge(codex, '/x/config.toml', text, launch);
+      expect(plan.status, text).toBe('invalid');
+      expect(plan.next).toBeNull();
+      expect(plan.detail).toContain('内联表');
+    }
+  });
+
   it('已有条目使用引号或点两侧空白时也识别，不生成重复表', () => {
     for (const table of ['[mcp_servers."paintress"]', "[mcp_servers.'paintress']", '[mcp_servers . paintress]']) {
       const existing = `${table}\ncommand = "old"\n`;

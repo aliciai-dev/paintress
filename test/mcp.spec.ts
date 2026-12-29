@@ -75,6 +75,8 @@ describe('写前查看器确保范围（P1）', () => {
       ['paintress_doc_info', {}],
       ['paintress_screenshot', {}],
       ['paintress_preset', { action: 'list' }],
+      ['paintress_preset', { action: 'seed' }], // dry-run：只出计划，不写文件，也不拉查看器
+      ['paintress_preset', { action: 'seed', apply: false }],
       ['paintress_preset', {}],
       ['paintress_font', { action: 'list' }],
       ['paintress_font', {}],

@@ -229,7 +229,7 @@ export function selectBoard(boards: readonly BoardBox[], query: string): BoardBo
 export async function screenshotPen(penPath: string, outPng: string, opts: ShotOptions = {}): Promise<ShotResult> {
   const browserPath = findBrowser();
   if (!browserPath) {
-    throw new Error('未找到可用浏览器：运行 npx playwright install chromium 安装，或安装 Chrome/Chromium，或设置 PTR_BROWSER 指向可执行文件');
+    throw new Error('未找到可用浏览器：运行 npx playwright-core install chromium 安装，或安装 Chrome/Chromium，或设置 PTR_BROWSER 指向可执行文件');
   }
   const loaded = loadDoc(penPath);
   // 项目预设与字体：截图必须与查看器看到的一致（字体走 file://，不需要起 HTTP 服务）

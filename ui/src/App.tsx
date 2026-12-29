@@ -382,6 +382,7 @@ export default function App() {
   }
 
   async function openProject(name: string): Promise<void> {
+    pendingMarkFocus = null;
     setActiveProject(name);
     setActiveFile(null);
     setSelectedId(null);
@@ -738,8 +739,8 @@ export default function App() {
         }
         return;
       }
-      if (isInteractiveTarget(ev)) return;
-      // Ctrl/Cmd+K：快速切换设计稿（输入框里不拦，见 specs/viewer-file-switcher.md）
+      // Ctrl/Cmd+K：即使焦点在按钮上也能快速切换（不能先按「这是交互控件」return，
+      // 否则 .qs-trigger / 侧栏项目按钮这类本来该用快捷键的地方会失效）
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
         if (!modalOpen() && activeProject() !== null && files().length > 0) {
           ev.preventDefault();
@@ -747,6 +748,7 @@ export default function App() {
         }
         return;
       }
+      if (isInteractiveTarget(ev)) return;
       if (ev.key === ' ' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         if (modalOpen()) return;
         viewportCtl?.setSpace(true);

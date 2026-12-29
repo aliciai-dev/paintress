@@ -64,6 +64,32 @@ describe('P0-2 静默渲染错误（纯函数层）', () => {
     expect(bg2.startsWith('linear-gradient(90.0deg,')).toBe(true);
   });
 
+  it('path 的外阴影颜色含引号也不能注入 onload 属性（style 属性必须整体转义）', () => {
+    const r = renderDocument({
+      version: '2.22',
+      children: [{
+        type: 'path', id: 'p', x: 0, y: 0, width: 100, height: 100,
+        viewBox: [0, 0, 100, 100], geometry: 'M0 0 L100 0 L100 100 Z', fill: '#ff0000',
+        effect: [{ type: 'shadow', color: '#ff0000" onload="alert(document.domain)" data-x="', blur: 3, offset: { x: 0, y: 0 } }],
+      }],
+    } as PenDocument);
+    expect(r.html).not.toContain(' onload="alert(document.domain)"');
+    expect(r.html).toContain('&quot; onload=&quot;');
+  });
+
+  it('path 改走矢量绘制后仍保留 blur 与 background_blur', () => {
+    const r = renderDocument({
+      version: '2.22',
+      children: [{
+        type: 'path', id: 'p', x: 0, y: 0, width: 100, height: 100,
+        viewBox: [0, 0, 100, 100], geometry: 'M0 0 L100 0 L100 100 Z', fill: '#ff0000',
+        effect: [{ type: 'blur', radius: 4 }, { type: 'background_blur', radius: 6 }],
+      }],
+    } as PenDocument);
+    expect(r.html).toContain('filter:blur(4px)');
+    expect(r.html).toContain('backdrop-filter:blur(6px)');
+  });
+
   it('path：纯色与描边都画在 SVG <path> 上，不再把描边画成外框 border', () => {
     const r = renderDocument({
       version: '2.22',

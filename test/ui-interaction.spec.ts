@@ -691,6 +691,17 @@ browserDescribe('查看器交互（真实浏览器）', () => {
     }
   }, 15_000);
 
+  it('焦点在按钮上时 Ctrl+K 仍能打开快速切换（不被交互控件判断误拦）', async () => {
+    const page = await openViewer();
+    try {
+      await page.locator('.qs-trigger').focus();
+      await page.keyboard.press('Control+k');
+      await page.waitForSelector('.quick-switch-modal');
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
+
   it('跨文件点标记：切到目标文件后自动选中节点（P1）', async () => {
     if (browser === undefined) throw new Error('浏览器未就绪');
     await sendRequest({ kind: 'clear-marks', project: PROJECT });

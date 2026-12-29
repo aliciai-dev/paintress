@@ -71,7 +71,11 @@ export function hasTomlPaintressEntry(text: string): boolean {
       section = sec[1]!.replace(/\s+/g, '');
       continue;
     }
-    if (/^mcp_servers\s*=\s*\{/.test(line) && section === '') return true;
+    // 根级 `mcp_servers = {...}` 只有在内联表里确实含 paintress 才算「已存在」；
+    // 空表或只有其他 server 时，另行追加 `[mcp_servers.paintress]` 会与内联表冲突（见下面的 invalid 分支）。
+    if (/^mcp_servers\s*=\s*\{/.test(line) && section === '') {
+      return new RegExp(`(?:^|[,{]\\s*)${keyName}\\s*=`).test(line);
+    }
     const dotted = new RegExp(`^mcp_servers\\s*\\.\\s*${keyName}\\s*=`).test(line);
     if (dotted && section === '') return true;
     const local = new RegExp(`^${keyName}\\s*=`).test(line);
@@ -96,6 +100,11 @@ export function planJsonMerge(
     // 已存在任何形式（含行内表/点写法/内联 mcp_servers）时不追加重复表，避免生成非法 TOML。
     if (hasTomlPaintressEntry(existing)) {
       return { ...base, status: 'noop', detail: '条目已存在（TOML 不自动改写）' };
+    }
+    // 根级内联 mcp_servers 不允许在外部追加 `[mcp_servers.paintress]`（TOML 禁止给内联表补键）。
+    // 不能自动改写成普通表（会丢注释/其他键），所以明确失败并给手工合并片段，而不是静默 noop。
+    if (/^\s*mcp_servers\s*=\s*\{/m.test(existing)) {
+      return { ...base, status: 'invalid', detail: 'mcp_servers 已是内联表，不能安全地在外部追加 paintress 表；请手工合并下方的片段' };
     }
     const next = `${existing.replace(/\s*$/, '')}\n\n${snippet}`;
     return { ...base, status: 'update', next, detail: '将追加条目（TOML 只追加，不改写既有内容）' };

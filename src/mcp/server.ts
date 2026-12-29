@@ -26,6 +26,7 @@ const NODE_WRITE_TOOLS = new Set([
 export function shouldEnsureViewer(name: string, args: Record<string, unknown>): boolean {
   if (NODE_WRITE_TOOLS.has(name)) return true;
   if (name === 'paintress_convert') return true;
+  if (name === 'paintress_preset' && args['action'] === 'seed') return args['apply'] === true;
   if (name === 'paintress_preset' || name === 'paintress_font' || name === 'paintress_component') {
     const action = typeof args['action'] === 'string' ? args['action'] : 'list';
     return action !== 'list';

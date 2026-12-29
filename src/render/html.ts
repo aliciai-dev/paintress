@@ -240,6 +240,8 @@ interface VectorShape {
   linecap?: string;
   linejoin?: string;
   filter: string;
+  /** background_blur 保留在外层 div 上（SVG 没有 backdrop-filter 语义） */
+  backdropFilter: string;
 }
 
 let vectorClipSeq = 0;
@@ -285,6 +287,10 @@ function makeVectorShape(
 ): VectorShape {
   const fx = outerShadowFilter(node['effect'], vars);
   if (fx.hasInner) warnings.push(`${label}: 矢量形状的内阴影暂不支持，已跳过`);
+  // shadow 已转成 SVG drop-shadow；blur / background_blur 也要保留，不能因改走矢量路径而静默消失
+  const effectCss = effectsToCss(node['effect'], vars, warnings, label);
+  const blur = effectCss.find(([p]) => p === 'filter')?.[1];
+  const backdropBlur = effectCss.find(([p]) => p === 'backdrop-filter')?.[1];
   const linecap = typeof node['strokeLinecap'] === 'string' ? node['strokeLinecap'] : undefined;
   const linejoin = typeof node['strokeLinejoin'] === 'string' ? node['strokeLinejoin'] : undefined;
   return {
@@ -296,7 +302,8 @@ function makeVectorShape(
     stroke: simpleStroke(node, vars),
     ...(linecap !== undefined ? { linecap } : {}),
     ...(linejoin !== undefined ? { linejoin } : {}),
-    filter: fx.filter,
+    filter: [fx.filter, blur ?? ''].filter((part) => part !== '').join(' '),
+    backdropFilter: backdropBlur ?? '',
   };
 }
 
@@ -305,7 +312,7 @@ function vectorShapeHtml(v: VectorShape): string {
   const vb = `${numStr(vx)} ${numStr(vy)} ${numStr(vw)} ${numStr(vh)}`;
   const rule = v.fillRule;
   const dAttr = escapeAttr(v.path);
-  const style = `display:block;width:100%;height:100%;overflow:visible${v.filter ? `;filter:${v.filter}` : ''}`;
+  const style = `display:block;width:100%;height:100%;overflow:visible${v.filter ? `;filter:${v.filter}` : ''}${v.backdropFilter ? `;backdrop-filter:${v.backdropFilter}` : ''}`;
   let fillHtml = '';
   if (v.solidFill !== null) {
     fillHtml = `<path d="${dAttr}" fill="${escapeAttr(v.solidFill)}" fill-rule="${rule}"/>`;
@@ -328,7 +335,7 @@ function vectorShapeHtml(v: VectorShape): string {
       `<path d="${dAttr}" fill="none" stroke="${escapeAttr(v.stroke.color)}" stroke-width="${numStr(v.stroke.width)}"` +
       ` vector-effect="non-scaling-stroke"${cap}${join}/>`;
   }
-  return `<svg viewBox="${vb}" width="100%" height="100%" preserveAspectRatio="none" style="${style}">${fillHtml}${strokeHtml}</svg>`;
+  return `<svg viewBox="${vb}" width="100%" height="100%" preserveAspectRatio="none" style="${escapeAttr(style)}">${fillHtml}${strokeHtml}</svg>`;
 }
 
 function hasOuterEffect(raw: unknown): boolean {
