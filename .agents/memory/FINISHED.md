@@ -297,3 +297,16 @@
 - 提示面：`SKILL.md` 增「Shapes that are easy to get wrong」（环/弧是一个节点、色环的写法、仍会降级的 `path` 与圆角多边形、`render`/`screenshot` 的 warning 要看），在 7000B 预算内；`FUTURE.md` 记下 `path` 节点渐变填充这个同族缺口。
 - 质量基线：`pnpm check` 0 错误、`pnpm test` **35 文件 508 用例全绿**、`pnpm build` 通过；新增 5 条 `test/geometry.spec.ts` 用例（整圆环 mask 百分比、弧的 mask 角度换算、渐变环不再降级、弧+渐变两层 mask、渐变环描边叠加、逐边描边警告）。
 - 证据：`.agents/implementations/2026-12-02_2108_ring-gradient-mask.md`。
+
+### 1.0 前安全与正确性收口（第一轮，2026-12-30）
+
+- 按 `specs/按建议的8项全修的方案出spec.md` 收掉 1.0 前 8 项 + 顺手三项：渲染页零脚本（iframe 只留 `allow-same-origin`、`/render*` 带 CSP、图标名白名单、`<style>` 转义）；写严读松（`validate` 逐节点报 error、`loadDoc` 只对根形状抛错、`update`/`insert` 按节点 schema 校验）；重复 id 与保留字 `root` 的读写语义；`/files` 资源白名单 + `nosniff`；`--bind auto` 的 WSL 兜底改绑网卡单 IP；daemon 韧性（watcher `error`、未捕获异常优雅退出、shutdown 释锁超时）；备份落 `PAINTRESS_HOME/backups` 保留 200 份并 fsync；预设损坏可降级/可重建；CI 增加 ui typecheck。
+- 评审修复：`/files` 白名单补 `.css`（项目 CSS 字体恢复可加载）；补 daemon 致命异常退出回归；bind/daemon 注释与 FUTURE 的 auto 描述同步。
+- 证据：`.agents/implementations/2026-12-30_0317_1-0-files-auto-daemon.md`、`.agents/implementations/2026-12-30_0333_css-daemon.md`；决策 `ARCHITECTURE.md#D-014`。
+
+### 1.0 前核心正确性收口（第二轮，2026-12-30）
+
+- 按 `specs/1.0-pre-hardening.md` 收掉 P0-1..P0-3 与 P1 选定项：切项目清空预设/组件状态并校验异步回写；`fillsToCss` 叠放顺序、`path`/多边形矢量 SVG 绘制、`textGrowth` 未设忽略宽高、变量多级解析与环检测、渐变/图像描边 warning、截图 `<base>` 与字体等待；`findBrowser` 跨平台与数字版本排序；`install`/`doctor` 退出码、Codex 内联 TOML 识别、CLI 与 MCP 同用 `z.object(inputSchema)` 校验、未知命令退出码 2；查看器键盘/跨文件标记/导出失败不导航/SSE 重连补同步；`shouldEnsureViewer` 覆盖全部会改项目文件的调用；浏览存活判据改为「SSE 连接或 90s 内有 HTTP」。
+- 评审修复：矢量 SVG `style` 属性整体转义（防恶意颜色注入属性）；Codex 根级内联 `mcp_servers` 空表不再误判 noop；`preset seed` dry-run 不拉起查看器；按钮聚焦时 Ctrl+K 仍开快速切换；矢量绘制保留 `blur`/`background_blur`。
+- 质量基线：`pnpm check`、`pnpm --dir ui typecheck`、`pnpm build`、`pnpm verify:pkg` 全过；`pnpm test` 38 文件 578 用例全绿。
+- 证据：`.agents/implementations/2026-12-30_0404_1-0-cli-mcp.md`、`.agents/implementations/2026-12-30_0417_codex-dry-run.md`；决策 `ARCHITECTURE.md#D-015`。

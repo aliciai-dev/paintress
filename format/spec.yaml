@@ -17,7 +17,7 @@ meta:
       observed_document_version: "2.22"
     ptr:
       version: 1
-      status: draft
+      status: stable
 
 # ============ 共享标量 ============
 

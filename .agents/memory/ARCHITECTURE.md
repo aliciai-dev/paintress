@@ -4,9 +4,18 @@
 
 ## 分层
 
-截至 2026-11-10，仓库**尚无代码层**：只有文档与空目录骨架（`AGENTS.md`、`README.md`、`LICENSE`、`.agents/`、`specs/`）。
+截至 2027-01-01，代码层与职责：
 
-无 `package.json`、无构建配置、无 CI 配置，因此技术栈与模块划分为 `TBD`（无 manifest / script 可引用，见 `specs/PLAN.md#未决问题`）。
+- `src/schema/` — 手写公共类型面 + zod 运行时 schema（`typed.ts` 的 `AssertSame` 编译断言，见 D-013）。
+- `src/doc/` — 文档读写（原子写、mtime 防覆盖、备份）、validate、项目/预设/字体/画谱。
+- `src/ops/` — 作用于内存文档的查询与编辑操作。
+- `src/render/` — 文档 → HTML/CSS、变量与 ref 解析、几何。
+- `src/shot/` — Playwright 截图（浏览器发现、倍率、字体等待）。
+- `src/mcp/` — MCP 工具定义（`tools.ts`）与 stdio server（`server.ts`）。
+- `src/web/` — 查看器 daemon（UDS 控制面、HTTP、SSE、watcher、端口阶梯、自动注册）。
+- `src/integrations/` — 多客户端 MCP 配置读写（`install` / `doctor`）。
+- `src/shared/`、`src/cli.ts`、`src/usage.ts` — 跨层共享模块、CLI 入口与帮助树。
+- `ui/` — Solid + Vite 查看器前端（构建产物 `ui/dist` 随包发布）；`format/spec.yaml` — 格式规格；`scripts/` — 发布与包内容自检。
 
 已确定的架构约束见 §决策记录。
 
