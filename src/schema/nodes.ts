@@ -204,7 +204,7 @@ export const NodeBase = {
   name: z.string().optional(),
   context: z.string().optional(),
   reusable: z.boolean().optional(),
-  theme: z.record(z.string()).optional(),
+  theme: z.record(z.string(), z.string()).optional(),
   enabled: BoolOrVar.optional(),
   opacity: NumOrVar.optional(),
   flipX: BoolOrVar.optional(),
@@ -387,7 +387,7 @@ const scriptObject = z
     ...NodeBase,
     ...sizeBlock,
     scriptUri: z.string().optional(),
-    inputs: z.record(z.union([z.string(), z.number(), z.boolean(), z.string().regex(/^\$.+/)]))
+    inputs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.string().regex(/^\$.+/)]))
       .optional(),
     clip: BoolOrVar.optional(),
   })
@@ -423,7 +423,7 @@ const refObject = z
     type: z.literal('ref'),
     ...NodeBase,
     ref: z.string(),
-    descendants: z.record(z.unknown()).optional(),
+    descendants: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
 

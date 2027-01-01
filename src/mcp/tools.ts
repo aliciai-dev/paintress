@@ -646,7 +646,7 @@ export const TOOLS: Record<string, ToolDef> = {
 
   paintress_update: {
     description: 'Shallow-merge attributes on one node (id and type are immutable).',
-    inputSchema: { path: z.string(), id: z.string(), patch: z.record(z.unknown()) },
+    inputSchema: { path: z.string(), id: z.string(), patch: z.record(z.string(), z.unknown()) },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
         const id = reqStr(a, 'id');
@@ -661,7 +661,7 @@ export const TOOLS: Record<string, ToolDef> = {
     inputSchema: {
       path: z.string(),
       parent: z.string().describe("parent id or 'root'"),
-      node: z.record(z.unknown()),
+      node: z.record(z.string(), z.unknown()),
       index: z.number().int().min(0).optional().describe('Index among siblings'),
     },
     run: (a) =>
@@ -701,7 +701,7 @@ export const TOOLS: Record<string, ToolDef> = {
       'Atomic update/insert/delete/move array; one failure discards all. Use one call instead of parallel writes to the same file.',
     inputSchema: {
       path: z.string(),
-      ops: z.array(z.record(z.unknown())).describe('[{op:"update",id,patch} | {op:"insert",parent,node,index?} | {op:"delete",id} | {op:"move",id,parent,index?}]'),
+      ops: z.array(z.record(z.string(), z.unknown())).describe('[{op:"update",id,patch} | {op:"insert",parent,node,index?} | {op:"delete",id} | {op:"move",id,parent,index?}]'),
     },
     run: (a) =>
       write(reqStr(a, 'path'), (doc, mark) => {
@@ -757,7 +757,7 @@ export const TOOLS: Record<string, ToolDef> = {
       apply: z.boolean().optional().describe('seed: true writes'),
       force: z.boolean().optional(),
       path: z.string().optional().describe('Design file or project dir'),
-      tokens: z.array(z.record(z.unknown())).min(1).optional().describe('Batch set: [{key,type,value,name?}]'),
+      tokens: z.array(z.record(z.string(), z.unknown())).min(1).optional().describe('Batch set: [{key,type,value,name?}]'),
       key: z.string().optional().describe('Token key (single set/remove)'),
       type: z.enum(['color', 'radius', 'spacing', 'fontSize', 'font']).optional().describe('color|radius|spacing|fontSize|font'),
       name: z.string().optional(),
@@ -765,7 +765,7 @@ export const TOOLS: Record<string, ToolDef> = {
       keys: z.array(z.string()).min(1).optional().describe('Batch remove: token keys'),
       group: z.string().optional().describe('Preset group name'),
       target: z.string().optional().describe('Node type the group applies to'),
-      props: z.record(z.string()).optional().describe('{prop:"$token"}'),
+      props: z.record(z.string(), z.string()).optional().describe('{prop:"$token"}'),
       verbose: z.boolean().optional().describe('Also return items and groups'),
     },
     run: (a) => {

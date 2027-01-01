@@ -43,7 +43,7 @@ export const ShaderFill = z
   .object({
     type: z.literal('shader'),
     url: z.string(),
-    uniforms: z.record(z.union([z.number(), z.boolean(), z.string(), z.array(z.number())])).optional(),
+    uniforms: z.record(z.string(), z.union([z.number(), z.boolean(), z.string(), z.array(z.number())])).optional(),
     ...fillCommon,
   })
   .passthrough();
@@ -115,7 +115,7 @@ export const ShaderEffect = z
   .object({
     type: z.literal('shader'),
     url: z.string(),
-    uniforms: z.record(z.unknown()).optional(),
+    uniforms: z.record(z.string(), z.unknown()).optional(),
     enabled: BoolOrVar.optional(),
   })
   .passthrough();

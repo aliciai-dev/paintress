@@ -12,7 +12,7 @@ import type { z } from 'zod';
  */
 
 /** 只要输出类型：用于 union / intersection 这类非 object schema。 */
-export type TypedSchema<T> = z.ZodType<T, z.ZodTypeDef, unknown>;
+export type TypedSchema<T> = z.ZodType<T, unknown>;
 
 /** 输出类型 + 保留 `.shape`：规格一致性测试要枚举字段名。 */
 export type TypedObject<T> = TypedSchema<T> & { shape: Record<string, z.ZodTypeAny> };

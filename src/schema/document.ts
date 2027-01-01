@@ -60,7 +60,7 @@ export type PtrDocument = PenDocument & { 'x-paintress': XPaintress };
 const variableValueLiteral = z.union([z.string(), z.number(), z.boolean()]);
 
 const themedValueObject = z
-  .object({ value: variableValueLiteral, theme: z.record(z.string()).optional() })
+  .object({ value: variableValueLiteral, theme: z.record(z.string(), z.string()).optional() })
   .passthrough();
 
 /** 变量定义：type + value（字面量或按主题分派的列表） */
@@ -100,9 +100,9 @@ const documentObject = z
   .object({
     version: z.string(),
     fileToken: z.string().optional(),
-    themes: z.record(z.array(z.string())).optional(),
-    imports: z.record(z.string()).optional(),
-    variables: z.record(variableDefObject).optional(),
+    themes: z.record(z.string(), z.array(z.string())).optional(),
+    imports: z.record(z.string(), z.string()).optional(),
+    variables: z.record(z.string(), variableDefObject).optional(),
     children: z.array(NodeSchema),
   })
   .passthrough();
@@ -127,9 +127,9 @@ const documentRootObject = z
   .object({
     version: z.string(),
     fileToken: z.string().optional(),
-    themes: z.record(z.array(z.string())).optional(),
-    imports: z.record(z.string()).optional(),
-    variables: z.record(variableDefObject).optional(),
+    themes: z.record(z.string(), z.array(z.string())).optional(),
+    imports: z.record(z.string(), z.string()).optional(),
+    variables: z.record(z.string(), variableDefObject).optional(),
     children: z.array(z.unknown()),
   })
   .passthrough();
